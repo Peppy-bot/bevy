@@ -1,9 +1,9 @@
 //! Bevy has an optional prepass that is controlled per-material. A prepass is a rendering pass that runs before the main pass.
-//! It will optionally generate various view textures. Currently it supports depth, normal, and motion vector textures.
+//! It will optionally generate various view textures. A material can read the depth and the normal textures in its shader.
 //! The textures are not generated for any material using alpha blending.
 
 use bevy::{
-    core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass, NormalPrepass},
+    core_pipeline::prepass::{DepthPrepass, NormalPrepass},
     light::NotShadowCaster,
     pbr::PbrPlugin,
     prelude::*,
@@ -54,8 +54,6 @@ fn setup(
         DepthPrepass,
         // This will generate a texture containing world normals (with normal maps applied)
         NormalPrepass,
-        // This will generate a texture containing screen space pixel motion vectors
-        MotionVectorPrepass,
     ));
 
     // plane
@@ -181,7 +179,6 @@ fn rotate(mut q: Query<&mut Transform, With<Rotates>>, time: Res<Time>) {
 struct ShowPrepassSettings {
     show_depth: u32,
     show_normals: u32,
-    show_motion_vectors: u32,
     padding_1: u32,
     padding_2: u32,
 }
@@ -218,13 +215,12 @@ fn toggle_prepass_view(
     mut writer: TextUiWriter,
 ) {
     if keycode.just_pressed(KeyCode::Space) {
-        *prepass_view = (*prepass_view + 1) % 4;
+        *prepass_view = (*prepass_view + 1) % 3;
 
         let label = match *prepass_view {
             0 => "transparent",
             1 => "depth",
             2 => "normals",
-            3 => "motion vectors",
             _ => unreachable!(),
         };
         let text = *text;
@@ -236,6 +232,5 @@ fn toggle_prepass_view(
         let mut mat = materials.get_mut(*material_handle).unwrap();
         mat.settings.show_depth = (*prepass_view == 1) as u32;
         mat.settings.show_normals = (*prepass_view == 2) as u32;
-        mat.settings.show_motion_vectors = (*prepass_view == 3) as u32;
     }
 }
