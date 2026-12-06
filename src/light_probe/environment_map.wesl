@@ -98,14 +98,17 @@ fn compute_cubemap_sample_dir(
 // multiple light probes and one for the case in which only the view light probe
 // is present.
 //
-// Without arrays of maps, the view's map is the one map bound, and a
-// reflection probe gives no map. A fragment inside a reflection probe that an
-// irradiance volume holds then reflects the volume's light in the place of the
-// view's map: the light that the volume gives a surface facing the direction
-// that the reflection samples, which, as a diffuse map's, is the radiance of
-// surroundings that give that light, as the rough reflection of the place
-// that the probe stands for. Where the probe fades out (its falloff), the
-// view's map makes up the rest of the weight.
+// Without arrays of maps, only one diffuse and one specular cubemap bind to a
+// view:
+// - When the view carries its own environment map (`view_cubemap_index >= 0`),
+//   it holds that map. Inside a reflection probe that an irradiance volume
+//   holds, the volume's light replaces the view's map for reflections.
+// - When the view carries no environment map (`view_cubemap_index < 0`), the
+//   single bound slot holds the first reflection probe's cubemap
+//   (`texture_index == 0`). Fragments inside that probe sample its prefiltered
+//   specular and diffuse cubemaps directly, while fragments outside it take
+//   their diffuse and specular light from the analytical sky fallback in
+//   `light_probes` (`fallback_sky_irradiance.w != 0.0`).
 
 @if(MULTIPLE_LIGHT_PROBES_IN_ARRAY)
 
@@ -238,18 +241,52 @@ fn compute_radiances(
     let roughness = input.roughness;
 
     var radiances: EnvironmentMapRadiances;
-
-    // If we have no light probe, bail.
-    if (light_probes.view_cubemap_index < 0) {
-        radiances.irradiance = vec3(0.0);
-        radiances.radiance = vec3(0.0);
-        return radiances;
-    }
+    radiances.irradiance = vec3(0.0);
+    radiances.radiance = vec3(0.0);
 
     // Split-sum approximation for image based lighting: https://cdn2.unrealengine.com/Resources/files/2013SiggraphPresentationsNotes-26915738.pdf
     // Technically we could use textureNumLevels(specular_environment_map) - 1 here, but we use a uniform
     // because textureNumLevels() does not work on WebGL2
     let radiance_level = perceptual_roughness * f32(light_probes.smallest_specular_mip_level_for_view);
+    let radiance_dir = radiance_sample_direction(N, R, roughness);
+
+    if (light_probes.view_cubemap_index < 0) {
+        let probe = bound_reflection_probe(world_position, clusterable_object_index_ranges);
+        if (probe.weight > 0.0) {
+            var enable_probe_diffuse = !found_diffuse_indirect;
+            @if(LIGHTMAP)
+            enable_probe_diffuse = enable_probe_diffuse &&
+                (probe.flags & LIGHT_PROBE_FLAG_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE) != 0u;
+            if (enable_probe_diffuse) {
+                var irradiance_sample_dir = quat_rotate(light_probes.view_rotation, N);
+                irradiance_sample_dir.z = -irradiance_sample_dir.z;
+                radiances.irradiance += textureSampleLevel(
+                    bindings::diffuse_environment_map,
+                    bindings::environment_map_sampler,
+                    irradiance_sample_dir,
+                    0.0).rgb * probe.intensity * probe.weight;
+            }
+            var radiance_sample_dir = quat_rotate(light_probes.view_rotation, radiance_dir);
+            radiance_sample_dir.z = -radiance_sample_dir.z;
+            radiances.radiance += textureSampleLevel(
+                bindings::specular_environment_map,
+                bindings::environment_map_sampler,
+                radiance_sample_dir,
+                radiance_level).rgb * probe.intensity * probe.weight;
+        }
+        let outdoor_weight = 1.0 - probe.weight;
+        if (outdoor_weight > 0.0) {
+            var enable_fallback_diffuse = !found_diffuse_indirect;
+            @if(LIGHTMAP)
+            enable_fallback_diffuse = enable_fallback_diffuse &&
+                light_probes.view_environment_map_affects_lightmapped_mesh_diffuse != 0u;
+            if (enable_fallback_diffuse) {
+                radiances.irradiance += sky_fallback_irradiance(N) * outdoor_weight;
+            }
+            radiances.radiance += sky_fallback_radiance(radiance_dir, perceptual_roughness) * outdoor_weight;
+        }
+        return radiances;
+    }
 
     let intensity = light_probes.intensity_for_view;
 
@@ -274,7 +311,7 @@ fn compute_radiances(
             0.0).rgb * intensity;
     }
 
-    var radiance_sample_dir = radiance_sample_direction(N, R, roughness);
+    var radiance_sample_dir = radiance_dir;
     // Rotating the world space ray direction by the environment map light view rotation,
     // it is equivalent to rotating the environment cubemap itself.
     radiance_sample_dir = quat_rotate(light_probes.view_rotation, radiance_sample_dir);
@@ -291,7 +328,7 @@ fn compute_radiances(
         if (probe_weight > 0.0) {
             let volume = irradiance_volume_light_for_reflection(
                 world_position,
-                radiance_sample_direction(N, R, roughness),
+                radiance_dir,
                 clusterable_object_index_ranges,
             );
             if (volume.found) {
@@ -493,12 +530,11 @@ fn reflected_maps_irradiance(
 
 @else   // MULTIPLE_LIGHT_PROBES_IN_ARRAY
 // The diffuse light of what gives the fragment at `world_position` its
-// reflection without arrays of maps: the view environment map along
-// `direction` (a world direction), and inside a reflection probe that an
-// irradiance volume holds, the volume's along the fragment's normal `N`, as
-// `compute_radiances` weighs them. The volume's reflection is the room's own
-// light: over its light along the normal, the scale keeps its change from
-// one direction to another at the level of the baked light.
+// reflection without arrays of maps: when a view environment map is bound, it
+// samples that map (and inside a reflection probe that an irradiance volume
+// holds, the volume's along `N`); when no view environment map is bound, it
+// samples the bound reflection probe's diffuse map inside the probe and the
+// analytical sky fallback outside it.
 fn reflected_maps_irradiance(
     world_position: vec3<f32>,
     N: vec3<f32>,
@@ -506,18 +542,32 @@ fn reflected_maps_irradiance(
     clusterable_object_index_ranges: ptr<function, ClusterableObjectIndexRanges>,
 ) -> vec3<f32> {
     var irradiance = vec3(0.0);
-    if (light_probes.view_cubemap_index >= 0) {
-        // Rotating the world space ray direction by the environment map light view rotation,
-        // it is equivalent to rotating the environment cubemap itself.
-        var sample_dir = quat_rotate(light_probes.view_rotation, direction);
-        // Cube maps are left-handed so we negate the z coordinate.
-        sample_dir.z = -sample_dir.z;
-        irradiance = textureSampleLevel(
-            bindings::diffuse_environment_map,
-            bindings::environment_map_sampler,
-            sample_dir,
-            0.0).rgb * light_probes.intensity_for_view;
+    if (light_probes.view_cubemap_index < 0) {
+        let probe = bound_reflection_probe(world_position, clusterable_object_index_ranges);
+        if (probe.weight > 0.0) {
+            var sample_dir = quat_rotate(light_probes.view_rotation, direction);
+            sample_dir.z = -sample_dir.z;
+            irradiance += textureSampleLevel(
+                bindings::diffuse_environment_map,
+                bindings::environment_map_sampler,
+                sample_dir,
+                0.0).rgb * probe.intensity * probe.weight;
+        }
+        if (probe.weight < 1.0) {
+            irradiance += sky_fallback_irradiance(direction) * (1.0 - probe.weight);
+        }
+        return irradiance;
     }
+    // Rotating the world space ray direction by the environment map light view rotation,
+    // it is equivalent to rotating the environment cubemap itself.
+    var sample_dir = quat_rotate(light_probes.view_rotation, direction);
+    // Cube maps are left-handed so we negate the z coordinate.
+    sample_dir.z = -sample_dir.z;
+    irradiance = textureSampleLevel(
+        bindings::diffuse_environment_map,
+        bindings::environment_map_sampler,
+        sample_dir,
+        0.0).rgb * light_probes.intensity_for_view;
     @if(IRRADIANCE_VOLUME) {
         let probe_weight = reflection_probe_weight(world_position, clusterable_object_index_ranges);
         if (probe_weight > 0.0) {
@@ -532,6 +582,84 @@ fn reflected_maps_irradiance(
         }
     }
     return irradiance;
+}
+
+/// Unit direction of `direction`, falling back to `light_probes.fallback_up`
+/// for a zero vector so normalization never yields NaN.
+fn safe_fallback_dir(direction: vec3<f32>) -> vec3<f32> {
+    let len = length(direction);
+    return select(light_probes.fallback_up.xyz, direction / len, len > 1e-6);
+}
+
+/// Analytical sky diffuse irradiance along `direction` from `light_probes`'s
+/// sky fallback.
+fn sky_fallback_irradiance(direction: vec3<f32>) -> vec3<f32> {
+    if (light_probes.fallback_sky_irradiance.w == 0.0) {
+        return vec3(0.0);
+    }
+    let up = saturate(0.5 + 0.5 * dot(safe_fallback_dir(direction), light_probes.fallback_up.xyz));
+    return mix(
+        light_probes.fallback_ground_radiance.rgb,
+        light_probes.fallback_sky_irradiance.rgb,
+        up,
+    );
+}
+
+/// Analytical sky radiance along `direction` from `light_probes`'s sky
+/// fallback, softened toward the hemisphere irradiance with roughness.
+fn sky_fallback_radiance(direction: vec3<f32>, perceptual_roughness: f32) -> vec3<f32> {
+    if (light_probes.fallback_sky_irradiance.w == 0.0) {
+        return vec3(0.0);
+    }
+    let dir = safe_fallback_dir(direction);
+    let elevation = dot(dir, light_probes.fallback_up.xyz);
+    let sharp = select(
+        mix(
+            light_probes.fallback_horizon_radiance.rgb,
+            light_probes.fallback_ground_radiance.rgb,
+            saturate(-elevation * 4.0),
+        ),
+        mix(
+            light_probes.fallback_horizon_radiance.rgb,
+            light_probes.fallback_sky_irradiance.rgb,
+            sqrt(saturate(elevation)),
+        ),
+        elevation >= 0.0,
+    );
+    return mix(sharp, sky_fallback_irradiance(dir), perceptual_roughness * perceptual_roughness);
+}
+
+/// The reflection probe bound at slot 0 (`texture_index == 0`) at
+/// `world_position` when no view environment map is attached.
+struct BoundReflectionProbe {
+    weight: f32,
+    intensity: f32,
+    flags: u32,
+};
+
+fn bound_reflection_probe(
+    world_position: vec3<f32>,
+    clusterable_object_index_ranges: ptr<function, ClusterableObjectIndexRanges>,
+) -> BoundReflectionProbe {
+    var iterator = light_probe_iterator_new(
+        world_position,
+        /*is_irradiance_volume=*/ false,
+        clusterable_object_index_ranges,
+    );
+    var out = BoundReflectionProbe(0.0, 0.0, 0u);
+    while (out.weight < 1.0) {
+        let query_result = light_probe_iterator_next(&iterator);
+        if (query_result.texture_index < 0) {
+            break;
+        }
+        if (query_result.texture_index == 0) {
+            out.weight += query_result.weight;
+            out.intensity = query_result.intensity;
+            out.flags = query_result.flags;
+        }
+    }
+    out.weight = min(out.weight, 1.0);
+    return out;
 }
 
 /// The weight of the reflection probes that contain the fragment at

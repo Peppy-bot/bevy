@@ -249,6 +249,8 @@ impl LightProbeComponent for EnvironmentMapLight {
 
     type QueryData = Option<Read<ParallaxCorrection>>;
 
+    const USES_SKY_FALLBACK: bool = true;
+
     fn id(&self, image_assets: &RenderAssets<GpuImage>) -> Option<Self::AssetId> {
         if image_assets.get(&self.diffuse_map).is_none()
             || image_assets.get(&self.specular_map).is_none()
@@ -260,6 +262,18 @@ impl LightProbeComponent for EnvironmentMapLight {
                 specular: self.specular_map.id(),
             })
         }
+    }
+
+    fn rotation(&self) -> Quat {
+        self.rotation
+    }
+
+    fn smallest_specular_mip_level(&self, image_assets: &RenderAssets<GpuImage>) -> u32 {
+        image_assets
+            .get(&self.specular_map)
+            .map_or(0, |specular_map| {
+                specular_map.texture_descriptor.mip_level_count - 1
+            })
     }
 
     fn intensity(&self) -> f32 {
