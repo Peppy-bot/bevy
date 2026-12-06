@@ -181,6 +181,16 @@ struct LightProbes {
     /// Whether the environment map attached to the view affects the diffuse
     /// lighting for lightmapped meshes.
     view_environment_map_affects_lightmapped_mesh_diffuse: u32,
+    /// Analytical sky fallback for fragments outside reflection probes on
+    /// devices without binding arrays: xyz is diffuse sky irradiance (cd/m^2),
+    /// w is 1.0 when active and 0.0 otherwise.
+    fallback_sky_irradiance: vec4<f32>,
+    /// xyz: mean sky radiance near the horizon (cd/m^2).
+    fallback_horizon_radiance: vec4<f32>,
+    /// xyz: ground radiance below the horizon (cd/m^2).
+    fallback_ground_radiance: vec4<f32>,
+    /// xyz: unit world-space up vector for the sky fallback hemisphere.
+    fallback_up: vec4<f32>,
 };
 
 /// Settings for screen space reflections.

@@ -20,6 +20,7 @@ use bevy_light::{
 use bevy_math::{Affine3A, FloatOrd, Mat4, Quat, Vec3, Vec4};
 use bevy_platform::collections::HashMap;
 use bevy_render::{
+    extract_component::{ExtractComponent, ExtractComponentPlugin},
     render_asset::RenderAssets,
     render_resource::{DynamicUniformBuffer, Sampler, ShaderType, TextureView},
     renderer::{RenderAdapter, RenderAdapterInfo, RenderDevice, RenderQueue},
@@ -116,6 +117,28 @@ struct RenderLightProbe {
     flags: u32,
 }
 
+/// Analytical sky radiance fallback for fragments outside every reflection
+/// probe on devices without texture binding arrays, where the single bound
+/// environment map slot holds a reflection probe instead of a sky cubemap.
+///
+/// All radiances are linear RGB in cd/m^2, the same units as
+/// `EnvironmentMapLight * intensity`.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, ExtractComponent)]
+#[extract_app(RenderApp)]
+pub struct ViewSkyFallback {
+    /// Diffuse irradiance (`E / pi`) from the sky hemisphere onto a surface
+    /// facing `up`, and zenith radiance for upward reflections.
+    pub sky_irradiance: Vec3,
+    /// Mean sky radiance near the horizon.
+    pub horizon_radiance: Vec3,
+    /// Ground radiance below the horizon.
+    pub ground_radiance: Vec3,
+    /// Unit world-space up vector (`Vec3::Z` in Z-up worlds).
+    pub up: Vec3,
+    /// Whether the sky fallback adds diffuse light to lightmapped meshes.
+    pub affects_lightmapped_mesh_diffuse: bool,
+}
+
 /// A per-view shader uniform that specifies all the light probes that the view
 /// takes into account.
 #[derive(ShaderType)]
@@ -156,6 +179,20 @@ pub struct LightProbesUniform {
     ///
     /// This will be 1 if the map does affect lightmapped meshes or 0 otherwise.
     view_environment_map_affects_lightmapped_mesh_diffuse: u32,
+
+    /// Analytical sky fallback for fragments outside reflection probes on
+    /// devices without binding arrays: xyz is diffuse sky irradiance (cd/m^2),
+    /// w is 1.0 when active and 0.0 otherwise.
+    fallback_sky_irradiance: Vec4,
+
+    /// xyz: mean sky radiance near the horizon (cd/m^2).
+    fallback_horizon_radiance: Vec4,
+
+    /// xyz: ground radiance below the horizon (cd/m^2).
+    fallback_ground_radiance: Vec4,
+
+    /// xyz: unit world-space up vector for the sky fallback hemisphere.
+    fallback_up: Vec4,
 }
 
 /// A GPU buffer that stores information about all light probes.
@@ -219,6 +256,12 @@ where
 
     // Various flags associated with the light probe.
     flags: RenderLightProbeFlags,
+
+    // World-space rotation of the cubemap (for reflection probes).
+    rotation: Quat,
+
+    // Smallest mip level of the probe's specular cubemap (0 if none).
+    smallest_specular_mip_level: u32,
 
     // The IDs of all assets associated with this light probe.
     //
@@ -288,6 +331,14 @@ where
     /// probe. Currently, the only light probe type that supports this is the
     /// [`EnvironmentMapLight`].
     view_light_probe_info: Option<C::ViewLightProbeInfo>,
+
+    /// Rotation of the reflection probe bound at index 0 when no view
+    /// environment map is attached (used on devices without binding arrays).
+    first_probe_rotation: Quat,
+
+    /// Smallest specular mip level of the reflection probe bound at index 0
+    /// when no view environment map is attached.
+    first_probe_smallest_specular_mip_level: u32,
 }
 
 /// A trait implemented by all components that represent light probes.
@@ -321,9 +372,23 @@ pub trait LightProbeComponent: Send + Sync + Component + Sized {
     /// [`RenderLightProbeFlags`] for this light probe.
     type QueryData: ReadOnlyQueryData;
 
+    /// Whether this light probe type uses [`ViewSkyFallback`] on views without
+    /// a view environment map.
+    const USES_SKY_FALLBACK: bool = false;
+
     /// Returns the asset ID or asset IDs of the texture or textures referenced
     /// by this light probe.
     fn id(&self, image_assets: &RenderAssets<GpuImage>) -> Option<Self::AssetId>;
+
+    /// Returns the rotation of this light probe's cubemap.
+    fn rotation(&self) -> Quat {
+        Quat::IDENTITY
+    }
+
+    /// Returns the smallest mip level of this light probe's specular cubemap.
+    fn smallest_specular_mip_level(&self, _image_assets: &RenderAssets<GpuImage>) -> u32 {
+        0
+    }
 
     /// Returns the intensity of this light probe.
     ///
@@ -378,6 +443,7 @@ impl Plugin for LightProbePlugin {
         app.add_plugins((
             EnvironmentMapGenerationPlugin,
             ExtractInstancesPlugin::<EnvironmentMapIds, RenderApp>::new(),
+            ExtractComponentPlugin::<ViewSkyFallback>::default(),
         ));
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
@@ -411,7 +477,16 @@ fn gather_light_probes<C>(
     image_assets: Res<RenderAssets<GpuImage>>,
     light_probe_query: Extract<Query<(Entity, &GlobalTransform, &LightProbe, &C, C::QueryData)>>,
     view_query: Extract<
-        Query<(RenderEntity, &GlobalTransform, &VisibleEntities, Option<&C>), With<Camera3d>>,
+        Query<
+            (
+                RenderEntity,
+                &GlobalTransform,
+                &VisibleEntities,
+                Option<&C>,
+                Option<&ViewSkyFallback>,
+            ),
+            With<Camera3d>,
+        >,
     >,
     mut view_light_probe_info: Local<Vec<LightProbeInfo<C>>>,
     mut commands: Commands,
@@ -419,7 +494,9 @@ fn gather_light_probes<C>(
     C: LightProbeComponent,
 {
     // Build up the light probes uniform and the key table.
-    for (view_entity, view_transform, visible_entities, view_component) in view_query.iter() {
+    for (view_entity, view_transform, visible_entities, view_component, view_sky_fallback) in
+        view_query.iter()
+    {
         view_light_probe_info.clear();
         let visible_light_probes = visible_entities.get(TypeId::of::<ClusterVisibilityClass>());
         for &main_entity in visible_light_probes {
@@ -449,8 +526,11 @@ fn gather_light_probes<C>(
         // Gather up the light probes in the list.
         render_view_light_probes.maybe_gather_light_probes(&view_light_probe_info);
 
-        // Record the per-view light probes.
-        if render_view_light_probes.is_empty() {
+        // Record the per-view light probes. Keep `RenderViewLightProbes`
+        // attached when a sky fallback is active so `ENVIRONMENT_MAP` stays
+        // enabled even if every reflection probe is frustum-culled.
+        let keep_for_sky_fallback = C::USES_SKY_FALLBACK && view_sky_fallback.is_some();
+        if render_view_light_probes.is_empty() && !keep_for_sky_fallback {
             commands
                 .get_entity(view_entity)
                 .expect("View entity wasn't synced.")
@@ -477,6 +557,7 @@ fn upload_light_probes(
     mut view_light_probes_query: Query<(
         Option<&RenderViewLightProbes<EnvironmentMapLight>>,
         Option<&RenderViewLightProbes<IrradianceVolume>>,
+        Option<&ViewSkyFallback>,
     )>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -495,7 +576,7 @@ fn upload_light_probes(
 
     // Process each view.
     for view_entity in views.iter() {
-        let Ok((render_view_environment_maps, render_view_irradiance_volumes)) =
+        let Ok((render_view_environment_maps, render_view_irradiance_volumes, sky_fallback)) =
             view_light_probes_query.get_mut(view_entity)
         else {
             error!("Failed to find `RenderViewLightProbes` for the view!");
@@ -506,6 +587,20 @@ fn upload_light_probes(
         // is one.
         let maybe_view_light_probe_info =
             render_view_environment_maps.and_then(|maps| maps.view_light_probe_info.as_ref());
+        let (
+            fallback_sky_irradiance,
+            fallback_horizon_radiance,
+            fallback_ground_radiance,
+            fallback_up,
+        ) = match sky_fallback {
+            Some(fallback) => (
+                fallback.sky_irradiance.extend(1.0),
+                fallback.horizon_radiance.extend(0.0),
+                fallback.ground_radiance.extend(0.0),
+                fallback.up.normalize_or(Vec3::Y).extend(0.0),
+            ),
+            None => (Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec3::Y.extend(0.0)),
+        };
         let mut light_probes_uniform = LightProbesUniform {
             reflection_probes: [RenderLightProbe::default(); MAX_VIEW_LIGHT_PROBES],
             irradiance_volumes: [RenderLightProbe::default(); MAX_VIEW_LIGHT_PROBES],
@@ -523,7 +618,9 @@ fn upload_light_probes(
             },
             smallest_specular_mip_level_for_view: match maybe_view_light_probe_info {
                 Some(view_light_probe_info) => view_light_probe_info.smallest_specular_mip_level,
-                None => 0,
+                None => render_view_environment_maps
+                    .map(|maps| maps.first_probe_smallest_specular_mip_level)
+                    .unwrap_or(0),
             },
             intensity_for_view: match maybe_view_light_probe_info {
                 Some(view_light_probe_info) => view_light_probe_info.intensity,
@@ -534,12 +631,21 @@ fn upload_light_probes(
                 Some(view_light_probe_info) => {
                     view_light_probe_info.affects_lightmapped_mesh_diffuse as u32
                 }
-                None => 1,
+                None => sky_fallback
+                    .is_none_or(|fallback| fallback.affects_lightmapped_mesh_diffuse)
+                    as u32,
             },
             view_rotation: match maybe_view_light_probe_info {
                 Some(view_light_probe_info) => view_light_probe_info.rotation.inverse().into(),
-                None => Quat::IDENTITY.into(),
+                None => render_view_environment_maps
+                    .map(|maps| maps.first_probe_rotation.inverse())
+                    .unwrap_or(Quat::IDENTITY)
+                    .into(),
             },
+            fallback_sky_irradiance,
+            fallback_horizon_radiance,
+            fallback_ground_radiance,
+            fallback_up,
         };
 
         // Add any environment maps that [`gather_light_probes`] found to the
@@ -581,6 +687,10 @@ impl Default for LightProbesUniform {
             intensity_for_view: 1.0,
             view_environment_map_affects_lightmapped_mesh_diffuse: 1,
             view_rotation: Quat::IDENTITY.into(),
+            fallback_sky_irradiance: Vec4::ZERO,
+            fallback_horizon_radiance: Vec4::ZERO,
+            fallback_ground_radiance: Vec4::ZERO,
+            fallback_up: Vec3::Y.extend(0.0),
         }
     }
 }
@@ -621,6 +731,8 @@ where
             asset_id: id,
             intensity: environment_map.intensity(),
             flags: environment_map.flags(&query_components),
+            rotation: environment_map.rotation(),
+            smallest_specular_mip_level: environment_map.smallest_specular_mip_level(image_assets),
         })
     }
 
@@ -646,6 +758,8 @@ where
             main_entity_to_render_light_probe_index: MainEntityHashMap::default(),
             render_light_probes: vec![],
             view_light_probe_info: None,
+            first_probe_rotation: Quat::IDENTITY,
+            first_probe_smallest_specular_mip_level: 0,
         }
     }
 
@@ -689,7 +803,13 @@ where
     fn maybe_gather_light_probes(&mut self, light_probes: &[LightProbeInfo<C>]) {
         for light_probe in light_probes.iter().take(MAX_VIEW_LIGHT_PROBES) {
             // Determine the index of the cubemap in the binding array.
+            let was_empty = self.binding_index_to_textures.is_empty();
             let cubemap_index = self.get_or_insert_cubemap(&light_probe.asset_id);
+            if was_empty && cubemap_index == 0 && self.view_light_probe_info.is_none() {
+                self.first_probe_rotation = light_probe.rotation;
+                self.first_probe_smallest_specular_mip_level =
+                    light_probe.smallest_specular_mip_level;
+            }
 
             // Assign an ID, and write in the index.
             let render_light_probe_index = self.render_light_probes.len() as u32;
@@ -726,6 +846,8 @@ where
             bounding_sphere_radius: self.bounding_sphere_radius,
             intensity: self.intensity,
             flags: self.flags,
+            rotation: self.rotation,
+            smallest_specular_mip_level: self.smallest_specular_mip_level,
             asset_id: self.asset_id.clone(),
         }
     }
@@ -772,7 +894,7 @@ pub(crate) fn add_cubemap_texture_view<'a>(
 ///
 /// If binding arrays aren't usable, we disable reflection probes and limit the
 /// number of irradiance volumes in the scene to 1.
-pub(crate) fn binding_arrays_are_usable(
+pub fn binding_arrays_are_usable(
     render_device: &RenderDevice,
     render_adapter: &RenderAdapter,
 ) -> bool {
