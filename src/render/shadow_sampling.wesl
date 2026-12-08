@@ -37,7 +37,7 @@ fn search_for_blockers_in_shadow_map_hardware(
     return vec2(0.0);
     } @else {
 
-    @if(PCSS_SAMPLERS_AVAILABLE) {
+    @if(DIRECTIONAL_PCSS || CLUSTERED_PCSS) {
 
     @if(NO_ARRAY_TEXTURES_SUPPORT)
     let sampled_depth = textureSampleLevel(
@@ -422,7 +422,7 @@ fn search_for_blockers_in_shadow_cubemap_hardware(
     return vec2(0.0);
     } @else {
 
-    @if(PCSS_SAMPLERS_AVAILABLE) {
+    @if(CLUSTERED_PCSS) {
 
     @if(NO_CUBE_ARRAY_TEXTURES_SUPPORT)
     let sampled_depth = textureSampleLevel(

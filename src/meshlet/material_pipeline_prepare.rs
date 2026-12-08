@@ -46,6 +46,8 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
     render_material_instances: Res<RenderMaterialInstances>,
     material_bind_group_allocators: Res<MaterialBindGroupAllocators>,
     mut mesh_vertex_buffer_layouts: ResMut<MeshVertexBufferLayouts>,
+    directional_lights: Query<&ExtractedDirectionalLight>,
+    point_lights: Query<&ExtractedPointLight>,
     mut views: Query<
         (
             &mut MeshletViewMaterialsMainOpaquePass,
@@ -70,6 +72,7 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
     >,
 ) {
     let fake_vertex_buffer_layout = &fake_vertex_buffer_layout(&mut mesh_vertex_buffer_layouts);
+    let pcss_key = pcss_pipeline_key(&directional_lights, &point_lights);
 
     for (
         mut materials,
@@ -151,6 +154,8 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
         if distance_fog {
             view_key |= MeshPipelineKey::DISTANCE_FOG;
         }
+
+        view_key |= pcss_key;
 
         view_key |= MeshPipelineKey::from_primitive_topology_and_strip_index(
             PrimitiveTopology::TriangleList,

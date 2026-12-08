@@ -357,9 +357,56 @@ fn mark_all_meshes_for_reextraction(
 #[derive(Resource, Deref, DerefMut, Default, Debug, Clone)]
 pub struct ViewKeyCache(HashMap<RetainedViewEntity, MeshPipelineKey>);
 
+pub(crate) fn pcss_pipeline_key(
+    directional_lights: &Query<&ExtractedDirectionalLight>,
+    point_lights: &Query<&ExtractedPointLight>,
+) -> MeshPipelineKey {
+    #[cfg(feature = "experimental_pbr_pcss")]
+    {
+        let mut key = MeshPipelineKey::NONE;
+        if directional_lights.iter().any(|light| {
+            light.shadow_maps_enabled && light.soft_shadow_size.is_some_and(|size| size > 0.0)
+        }) {
+            key |= MeshPipelineKey::DIRECTIONAL_PCSS;
+        }
+        if point_lights.iter().any(|light| {
+            light.shadow_maps_enabled && light.soft_shadows_enabled && light.radius > 0.0
+        }) {
+            key |= MeshPipelineKey::CLUSTERED_PCSS;
+        }
+        key
+    }
+    #[cfg(not(feature = "experimental_pbr_pcss"))]
+    {
+        let _ = (directional_lights, point_lights);
+        MeshPipelineKey::NONE
+    }
+}
+
+pub(crate) fn push_pcss_shader_defs(key: MeshPipelineKey, shader_defs: &mut Vec<ShaderDefVal>) {
+    #[cfg(feature = "experimental_pbr_pcss")]
+    {
+        if key.contains(MeshPipelineKey::DIRECTIONAL_PCSS) {
+            shader_defs.push("DIRECTIONAL_PCSS".into());
+        }
+        if key.contains(MeshPipelineKey::CLUSTERED_PCSS) {
+            shader_defs.push("CLUSTERED_PCSS".into());
+        }
+        if key.intersects(MeshPipelineKey::DIRECTIONAL_PCSS | MeshPipelineKey::CLUSTERED_PCSS) {
+            shader_defs.push("PCSS_SAMPLERS_AVAILABLE".into());
+        }
+    }
+    #[cfg(not(feature = "experimental_pbr_pcss"))]
+    {
+        let _ = (key, shader_defs);
+    }
+}
+
 pub fn check_views_need_specialization(
     mut view_key_cache: ResMut<ViewKeyCache>,
     mut dirty_specializations: ResMut<DirtySpecializations>,
+    directional_lights: Query<&ExtractedDirectionalLight>,
+    point_lights: Query<&ExtractedPointLight>,
     mut views: Query<(
         &ExtractedView,
         Option<&ExtractedCamera>,
@@ -391,6 +438,7 @@ pub fn check_views_need_specialization(
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
 ) {
     seen_views.clear();
+    let pcss_key = pcss_pipeline_key(&directional_lights, &point_lights);
 
     for (
         view,
@@ -456,6 +504,8 @@ pub fn check_views_need_specialization(
         if has_contact_shadows {
             view_key |= MeshPipelineKey::CONTACT_SHADOWS;
         }
+
+        view_key |= pcss_key;
 
         if view.invert_culling {
             view_key |= MeshPipelineKey::INVERT_CULLING;
@@ -3127,7 +3177,9 @@ bitflags::bitflags! {
         const INVERT_CULLING                    = 1 << 22;
         const PREPASS_READS_MATERIAL            = 1 << 23;
         const CONTACT_SHADOWS                   = 1 << 24;
-        const LAST_FLAG                         = Self::CONTACT_SHADOWS.bits();
+        const DIRECTIONAL_PCSS                  = 1 << 25;
+        const CLUSTERED_PCSS                    = 1 << 26;
+        const LAST_FLAG                         = Self::CLUSTERED_PCSS.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -3619,8 +3671,7 @@ impl SpecializedMeshPipeline for MeshPipeline {
         #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
         shader_defs.push("WEBGL2".into());
 
-        #[cfg(feature = "experimental_pbr_pcss")]
-        shader_defs.push("PCSS_SAMPLERS_AVAILABLE".into());
+        push_pcss_shader_defs(key, &mut shader_defs);
 
         if key.contains(MeshPipelineKey::TONEMAP_IN_SHADER) {
             shader_defs.push("TONEMAP_IN_SHADER".into());

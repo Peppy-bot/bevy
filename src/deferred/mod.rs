@@ -322,8 +322,7 @@ impl SpecializedRenderPipeline for DeferredLightingLayout {
             }
         }
 
-        #[cfg(feature = "experimental_pbr_pcss")]
-        shader_defs.push("PCSS_SAMPLERS_AVAILABLE".into());
+        crate::push_pcss_shader_defs(key, &mut shader_defs);
 
         #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
         shader_defs.push("SIXTEEN_BYTE_ALIGNMENT".into());
