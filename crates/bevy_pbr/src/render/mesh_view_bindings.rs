@@ -70,6 +70,8 @@ use {crate::MESH_PIPELINE_VIEW_LAYOUT_SAFE_MAX_TEXTURES, bevy_utils::once, traci
 pub const VISIBILITY_RANGES_BINDING_INDEX: u32 = 11;
 pub const TONEMAPPING_LUT_TEXTURE_BINDING_INDEX: u32 = 15;
 pub const TONEMAPPING_LUT_SAMPLER_BINDING_INDEX: u32 = 16;
+#[cfg(feature = "experimental_pbr_pcss")]
+pub const SHADOW_DEPTH_SAMPLER_BINDING_INDEX: u32 = 19;
 pub const LINEAR_SAMPLER_BINDING_INDEX: u32 = 22;
 
 /// A `Linear/ClampToEdge` sampler shared across multiple view bindings
@@ -444,7 +446,16 @@ fn layout_entries(
         ),));
     }
 
-    // Common linear sampler (shared by transmission, atmosphere, area-light LUTs, DFG LUT, and PCSS shadows)
+    // Sampler of the blocker search of PCSS
+    #[cfg(feature = "experimental_pbr_pcss")]
+    {
+        entries = entries.extend_with_indices(((
+            SHADOW_DEPTH_SAMPLER_BINDING_INDEX,
+            sampler(SamplerBindingType::NonFiltering),
+        ),));
+    }
+
+    // Common linear sampler (shared by transmission, atmosphere, area-light LUTs, and DFG LUT)
     entries = entries.extend_with_indices(((
         LINEAR_SAMPLER_BINDING_INDEX,
         sampler(SamplerBindingType::Filtering),
@@ -806,6 +817,14 @@ pub fn prepare_mesh_view_bind_groups(
                 ),
                 (LINEAR_SAMPLER_BINDING_INDEX, &linear_sampler.0),
             ));
+
+            #[cfg(feature = "experimental_pbr_pcss")]
+            {
+                entries = entries.extend_with_indices(((
+                    SHADOW_DEPTH_SAMPLER_BINDING_INDEX,
+                    &shadow_samplers.shadow_depth_sampler,
+                ),));
+            }
 
             if let Some(view_fog_offset) = view_fog_offset {
                 layout_key |= MeshPipelineViewLayoutKey::DISTANCE_FOG;
