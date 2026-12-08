@@ -280,9 +280,9 @@ fn layout_entries(
             ),
             // Point Shadow Texture Array Comparison Sampler
             (3, sampler(SamplerBindingType::Comparison)),
-            // Point Shadow Texture Array Linear Sampler
+            // Point Shadow Texture Array Non-Filtering Sampler
             #[cfg(feature = "experimental_pbr_pcss")]
-            (4, sampler(SamplerBindingType::Filtering)),
+            (4, sampler(SamplerBindingType::NonFiltering)),
             // Directional Shadow Texture Array
             (
                 5,
@@ -297,9 +297,9 @@ fn layout_entries(
             ),
             // Directional Shadow Texture Array Comparison Sampler
             (6, sampler(SamplerBindingType::Comparison)),
-            // Directional Shadow Texture Array Linear Sampler
+            // Directional Shadow Texture Array Non-Filtering Sampler
             #[cfg(feature = "experimental_pbr_pcss")]
-            (7, sampler(SamplerBindingType::Filtering)),
+            (7, sampler(SamplerBindingType::NonFiltering)),
             // PointLights
             (
                 8,

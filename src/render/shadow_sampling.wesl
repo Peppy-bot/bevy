@@ -271,6 +271,82 @@ fn sample_shadow_map(
     return 0.0;
 }
 
+/// Samples an orthographic directional shadow cascade with physically-scaled
+/// PCSS. `light_size` is the penumbra slope (penumbra radius in metres per
+/// metre of blocker-to-receiver distance along the light ray). The blocker
+/// search radius matches the maximum penumbra radius (`1.5 * light_size`,
+/// capped to keep the 8-tap spiral noise-free under TAA) so penumbras never
+/// clip at the search boundary, and each tap compares against the receiver's
+/// tangent plane (`receiver_plane_slope`) so widened PCF kernels do not
+/// self-shadow on sloped or grazing surfaces.
+fn sample_directional_shadow_map_pcss(
+    light_local: vec2<f32>,
+    depth: f32,
+    array_index: i32,
+    frag_coord_xy: vec2<f32>,
+    texel_size: f32,
+    z_range: f32,
+    receiver_plane_slope: vec2<f32>,
+    light_size: f32,
+) -> f32 {
+    let shadow_map_size = vec2<f32>(textureDimensions(view_bindings::directional_shadow_textures));
+    let cascade_diameter = texel_size * shadow_map_size.x;
+    let min_radius_m = texel_size * 1.5;
+    let max_radius_m = max(min(light_size * 1.5, cascade_diameter * 0.08), min_radius_m);
+    let inv_diameter = select(0.0, 1.0 / cascade_diameter, cascade_diameter > 0.0);
+    let receiver_plane_dz_per_uv = select(
+        vec2<f32>(0.0),
+        receiver_plane_slope * (cascade_diameter / z_range),
+        z_range > 0.0,
+    );
+
+    @if(SHADOW_FILTER_METHOD_TEMPORAL)
+    let temporal = true;
+    @else
+    let temporal = false;
+
+    var spiral = array<vec2<f32>, 8>(
+        utils::SPIRAL_OFFSET_0_,
+        utils::SPIRAL_OFFSET_1_,
+        utils::SPIRAL_OFFSET_2_,
+        utils::SPIRAL_OFFSET_3_,
+        utils::SPIRAL_OFFSET_4_,
+        utils::SPIRAL_OFFSET_5_,
+        utils::SPIRAL_OFFSET_6_,
+        utils::SPIRAL_OFFSET_7_,
+    );
+
+    let search_rot = random_rotation_matrix(frag_coord_xy + vec2<f32>(17.0, 31.0), temporal);
+    let search_scale = max_radius_m * inv_diameter;
+    var blocker = vec2<f32>(0.0);
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let offset = (search_rot * spiral[i]) * search_scale;
+        let plane_depth = clamp(depth + dot(receiver_plane_dz_per_uv, offset), 0.0, 1.0);
+        let hit = search_for_blockers_in_shadow_map_hardware(
+            light_local + offset,
+            plane_depth,
+            array_index,
+        );
+        blocker += vec2<f32>(max(hit.x - plane_depth, 0.0) * hit.y, hit.y);
+    }
+
+    var filter_radius_m = min_radius_m;
+    if (blocker.y > 0.0) {
+        let blocker_distance_m = (blocker.x / blocker.y) * z_range;
+        filter_radius_m = clamp(blocker_distance_m * light_size, min_radius_m, max_radius_m);
+    }
+
+    let pcf_rot = random_rotation_matrix(frag_coord_xy, temporal);
+    let pcf_scale = filter_radius_m * inv_diameter;
+    var sum = 0.0;
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let offset = (pcf_rot * spiral[i]) * pcf_scale;
+        let plane_depth = clamp(depth + dot(receiver_plane_dz_per_uv, offset), 0.0, 1.0);
+        sum += sample_shadow_map_hardware(light_local + offset, plane_depth, array_index);
+    }
+    return sum * 0.125;
+}
+
 /// Samples the shadow map for a directional light when percentage-closer soft
 /// shadows are being used.
 ///
@@ -349,17 +425,19 @@ fn search_for_blockers_in_shadow_cubemap_hardware(
     @if(PCSS_SAMPLERS_AVAILABLE) {
 
     @if(NO_CUBE_ARRAY_TEXTURES_SUPPORT)
-    let sampled_depth = textureSample(
+    let sampled_depth = textureSampleLevel(
         view_bindings::point_shadow_textures,
         view_bindings::point_shadow_textures_linear_sampler,
         light_local,
+        0u,
     );
     @else
-    let sampled_depth = textureSample(
+    let sampled_depth = textureSampleLevel(
         view_bindings::point_shadow_textures,
         view_bindings::point_shadow_textures_linear_sampler,
         light_local,
         i32(light_id),
+        0u,
     );
 
     return select(vec2(0.0), vec2(sampled_depth, 1.0), sampled_depth >= depth);

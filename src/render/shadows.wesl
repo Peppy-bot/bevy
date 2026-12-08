@@ -2,8 +2,8 @@ import package::render::{
     mesh_view_types::POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE,
     mesh_view_bindings as view_bindings,
     shadow_sampling::{
-        SPOT_SHADOW_TEXEL_SIZE, sample_shadow_cubemap, sample_shadow_cubemap_pcss,
-        sample_shadow_map, sample_shadow_map_pcss,
+        SPOT_SHADOW_TEXEL_SIZE, sample_directional_shadow_map_pcss, sample_shadow_cubemap,
+        sample_shadow_cubemap_pcss, sample_shadow_map, sample_shadow_map_pcss,
     }
 };
 
@@ -198,14 +198,48 @@ fn sample_directional_cascade(
     let array_index = i32((*light).depth_texture_base_index + cascade_index);
     let texel_size = (*cascade).texel_size;
 
-    // If soft shadows are enabled, use the PCSS path.
+    // If soft shadows are enabled, use the orthographic directional PCSS path.
     if ((*light).soft_shadow_size > 0.0) {
-        return sample_shadow_map_pcss(
+        let clip_from_world = (*cascade).clip_from_world;
+        let x_row = vec3<f32>(
+            clip_from_world[0].x,
+            clip_from_world[1].x,
+            clip_from_world[2].x,
+        );
+        let y_row = vec3<f32>(
+            clip_from_world[0].y,
+            clip_from_world[1].y,
+            clip_from_world[2].y,
+        );
+        let z_row = vec3<f32>(
+            clip_from_world[0].z,
+            clip_from_world[1].z,
+            clip_from_world[2].z,
+        );
+        let x_len = length(x_row);
+        let y_len = length(y_row);
+        let inv_z_range = length(z_row);
+        let light_x = select(vec3<f32>(1.0, 0.0, 0.0), x_row / x_len, x_len > 0.0);
+        let light_y = select(vec3<f32>(0.0, 1.0, 0.0), y_row / y_len, y_len > 0.0);
+        let z_range = select(0.0, 1.0 / inv_z_range, inv_z_range > 0.0);
+        let normal_len = length(surface_normal);
+        let normal = select((*light).direction_to_light.xyz, surface_normal / normal_len, normal_len > 0.0);
+        let light_z = (*light).direction_to_light.xyz;
+        let n_dot_l = max(dot(normal, light_z), 0.15);
+        // Analytical slope of the receiver's tangent plane in shadow-map space:
+        // d(world_z_along_light) / d(uv * cascade_diameter) = vec2(-N.X_l, +N.Y_l) / N.Z_l.
+        let receiver_plane_slope = vec2<f32>(
+            -dot(normal, light_x),
+            dot(normal, light_y),
+        ) / n_dot_l;
+        return sample_directional_shadow_map_pcss(
             light_local.xy,
             light_local.z,
             array_index,
             frag_coord_xy,
             texel_size,
+            z_range,
+            receiver_plane_slope,
             (*light).soft_shadow_size,
         );
     }

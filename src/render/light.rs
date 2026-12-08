@@ -265,6 +265,12 @@ pub fn init_shadow_samplers(mut commands: Commands, render_device: Res<RenderDev
         mipmap_filter: MipmapFilterMode::Nearest,
         ..default()
     };
+    #[cfg(feature = "experimental_pbr_pcss")]
+    let non_filtering_sampler_descriptor = SamplerDescriptor {
+        mag_filter: FilterMode::Nearest,
+        min_filter: FilterMode::Nearest,
+        ..base_sampler_descriptor
+    };
 
     commands.insert_resource(ShadowSamplers {
         point_light_comparison_sampler: render_device.create_sampler(&SamplerDescriptor {
@@ -272,13 +278,14 @@ pub fn init_shadow_samplers(mut commands: Commands, render_device: Res<RenderDev
             ..base_sampler_descriptor
         }),
         #[cfg(feature = "experimental_pbr_pcss")]
-        point_light_linear_sampler: render_device.create_sampler(&base_sampler_descriptor),
+        point_light_linear_sampler: render_device.create_sampler(&non_filtering_sampler_descriptor),
         directional_light_comparison_sampler: render_device.create_sampler(&SamplerDescriptor {
             compare: Some(CompareFunction::GreaterEqual),
             ..base_sampler_descriptor
         }),
         #[cfg(feature = "experimental_pbr_pcss")]
-        directional_light_linear_sampler: render_device.create_sampler(&base_sampler_descriptor),
+        directional_light_linear_sampler: render_device
+            .create_sampler(&non_filtering_sampler_descriptor),
     });
 }
 
