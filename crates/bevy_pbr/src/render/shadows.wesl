@@ -2,10 +2,13 @@ import package::render::{
     mesh_view_types::POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE,
     mesh_view_bindings as view_bindings,
     shadow_sampling::{
-        SPOT_SHADOW_TEXEL_SIZE, sample_directional_shadow_map_pcss, sample_shadow_cubemap,
-        sample_shadow_cubemap_pcss, sample_shadow_map, sample_shadow_map_pcss,
+        SPOT_SHADOW_TEXEL_SIZE, sample_shadow_cubemap, sample_shadow_map,
     }
 };
+@if(DIRECTIONAL_PCSS)
+import package::render::shadow_sampling::sample_directional_shadow_map_pcss;
+@if(CLUSTERED_PCSS)
+import package::render::shadow_sampling::{sample_shadow_cubemap_pcss, sample_shadow_map_pcss};
 
 import bevy_render::{
     color_operations::hsv_to_rgb,
@@ -50,6 +53,7 @@ fn fetch_point_shadow(
     // If soft shadows are enabled, use the PCSS path. Cubemaps assume a
     // left-handed coordinate space, so we have to flip the z-axis when
     // sampling.
+    @if(CLUSTERED_PCSS)
     if ((*light).soft_shadow_size > 0.0) {
         return sample_shadow_cubemap_pcss(
             frag_ls * flip_z,
@@ -111,6 +115,7 @@ fn fetch_spot_shadow(
 
     // If soft shadows are enabled, use the PCSS path.
     let array_index = i32(light_id) + view_bindings::lights.spot_light_shadowmap_offset;
+    @if(CLUSTERED_PCSS)
     if ((*light).soft_shadow_size > 0.0) {
         return sample_shadow_map_pcss(
             shadow_uv,
@@ -199,6 +204,7 @@ fn sample_directional_cascade(
     let texel_size = (*cascade).texel_size;
 
     // If soft shadows are enabled, use the orthographic directional PCSS path.
+    @if(DIRECTIONAL_PCSS)
     if ((*light).soft_shadow_size > 0.0) {
         let clip_from_world = (*cascade).clip_from_world;
         let x_row = vec3<f32>(
