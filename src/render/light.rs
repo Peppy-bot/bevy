@@ -2940,13 +2940,29 @@ pub const LATE_SHADOW_PASS: bool = true;
 /// At present, these consist of the point and spot light shadow maps.
 pub fn shared_shadow_pass<const IS_LATE: bool>(
     world: &World,
-    view_light_query: ViewQuery<(Entity, &ShadowView, &ExtractedView, Has<OcclusionCulling>)>,
+    view_light_query: ViewQuery<(
+        Entity,
+        &ShadowView,
+        &ExtractedView,
+        Has<OcclusionCulling>,
+        Option<&HeldShadowView>,
+        Has<PreprocessBindGroups>,
+    )>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
+    pipeline_cache: Res<PipelineCache>,
+    preprocess_pipelines: Option<Res<PreprocessPipelines>>,
+    gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
     mut ctx: RenderContext,
 ) {
-    let (view_light_entity, view_light, extracted_light_view, occlusion_culling) =
-        view_light_query.into_inner();
-    view_shadow_pass::<IS_LATE>(
+    let (
+        view_light_entity,
+        view_light,
+        extracted_light_view,
+        occlusion_culling,
+        held,
+        has_preprocess_bind_groups,
+    ) = view_light_query.into_inner();
+    let drawn_phase = view_shadow_pass::<IS_LATE>(
         view_light_entity,
         view_light,
         extracted_light_view,
@@ -2955,6 +2971,15 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
         &shadow_render_phases,
         &mut ctx,
     );
+    if let (Some(phase), Some(held)) = (drawn_phase, held) {
+        held.note_draw(
+            phase,
+            &pipeline_cache,
+            preprocess_pipelines.as_deref(),
+            &gpu_preprocessing_support,
+            has_preprocess_bind_groups,
+        );
+    }
 }
 
 /// Renders the shadow maps that are associated with a specific view.
@@ -3043,23 +3068,22 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
 }
 
 /// A common helper function to render a shadow map.
-fn view_shadow_pass<const IS_LATE: bool>(
+///
+/// Returns the phase that it drew with no error, if any.
+fn view_shadow_pass<'a, const IS_LATE: bool>(
     view_light_entity: Entity,
     view_light: &ShadowView,
     extracted_light_view: &ExtractedView,
     occlusion_culling: bool,
     world: &World,
-    shadow_render_phases: &ViewBinnedRenderPhases<Shadow>,
+    shadow_render_phases: &'a ViewBinnedRenderPhases<Shadow>,
     ctx: &mut RenderContext,
-) {
+) -> Option<&'a BinnedRenderPhase<Shadow>> {
     if IS_LATE && !occlusion_culling {
-        return;
+        return None;
     }
 
-    let Some(shadow_phase) = shadow_render_phases.get(&extracted_light_view.retained_view_entity)
-    else {
-        return;
-    };
+    let shadow_phase = shadow_render_phases.get(&extracted_light_view.retained_view_entity)?;
 
     #[cfg(feature = "trace")]
     let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
@@ -3077,7 +3101,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
 
     if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
         error!("Error encountered while rendering the shadow phase {err:?}");
+        return None;
     }
+    Some(shadow_phase)
 }
 
 /// Creates the [`ClusterableObjectType`] data for a point or spot light.
