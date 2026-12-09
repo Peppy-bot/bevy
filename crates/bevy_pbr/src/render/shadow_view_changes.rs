@@ -20,17 +20,26 @@
 //! * the mesh or the material of a caster of the view changed, by handle or
 //!   by content, or a mesh that the view shows became a caster
 //!   ([`DirtySpecializations`]);
-//! * the last draw left out a caster that the next draw can show: one that
+//! * one of its casters is culled on the GPU alone (`NoCpuCulling`): what
+//!   the GPU reads to cull it is in no list of a frame;
+//! * its last draw left out a caster that the next draw can show: one that
 //!   waits for its material or for its mesh instance
-//!   ([`PendingShadowQueues`]), or one whose pipeline was not compiled. A
-//!   mesh whose vertices are not on the GPU waits in no queue: no draw
-//!   shows it until they arrive, which [`DirtySpecializations`] tells.
+//!   ([`PendingShadowQueues`]), or it was no draw in full
+//!   ([`HeldShadowView::note_draw`]). A mesh whose vertices are not on the
+//!   GPU waits in no queue: no draw shows it until they arrive, which
+//!   [`DirtySpecializations`] tells.
 //!
 //! A view is a root view of the render graph through its
 //! [`RootNonCameraView`]. [`choose_shadow_views_to_draw`] gives that marker
 //! to each view that must be drawn and takes it from each other one, so a
 //! view that holds its picture runs no pass at all: no shadow pass and no
 //! mesh preprocessing.
+//!
+//! Nothing tells that a shader gives a caster another shape with no change
+//! of its transform, of its mesh or of its material, as a vertex shader
+//! that reads the time does. Such a caster carries
+//! [`AnimatedShadowCaster`], and each view that shows it is drawn in each
+//! frame.
 //!
 //! The shadow maps of a directional light are not held: its cascades follow
 //! the camera.
@@ -41,14 +50,16 @@ use bevy_ecs::{prelude::*, schedule::ScheduleLabel};
 use bevy_math::{Mat4, UVec4};
 use bevy_mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh, Mesh3d, MeshTag};
 use bevy_render::{
+    batching::gpu_preprocessing::GpuPreprocessingSupport,
     camera::DirtySpecializations,
     render_phase::{BinnedRenderPhase, ViewBinnedRenderPhases},
     render_resource::{CachedRenderPipelineId, PipelineCache, TextureId},
     sync_world::MainEntity,
-    view::{ExtractedView, RenderShadowMapVisibleEntities, RenderVisibleEntitiesClass},
+    view::{ExtractedView, RenderShadowMapVisibleEntities},
     Extract,
 };
 use bevy_transform::components::GlobalTransform;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// The layer of a shadow map texture that a view of a point or spot light
 /// draws.
@@ -85,16 +96,59 @@ impl ShadowViewPicture {
     }
 }
 
-/// The picture that the layer of a view of a point or spot light holds:
-/// the one of its last draw, when that draw left out no caster, and `None`
-/// before the first such draw.
+/// The picture that the layer of a view of a point or spot light holds.
 #[derive(Component, Default, Debug)]
-pub struct HeldShadowView(Option<ShadowViewPicture>);
+pub struct HeldShadowView {
+    /// The picture of the last draw that [`choose_shadow_views_to_draw`]
+    /// asked for, when no caster waited for that draw, and `None` before
+    /// the first such draw.
+    picture: Option<ShadowViewPicture>,
+    /// Whether the pass of that draw drew each item of the view
+    /// ([`Self::note_draw`]). The pass sets it, and reads the view only.
+    drawn_in_full: AtomicBool,
+}
+
+impl HeldShadowView {
+    /// Notes that a pass drew `phase` into the layer of the view with no
+    /// error. The draw is in full when each item drew: an item draws
+    /// nothing while its pipeline is not compiled, and, as `DrawMesh` tells,
+    /// while the mesh preprocessing of the view did not run, for want of
+    /// its bind groups or of its pipelines.
+    pub(crate) fn note_draw(
+        &self,
+        phase: &BinnedRenderPhase<Shadow>,
+        pipeline_cache: &PipelineCache,
+        preprocess_pipelines: Option<&PreprocessPipelines>,
+        preprocessing_support: &GpuPreprocessingSupport,
+        has_preprocess_bind_groups: bool,
+    ) {
+        let instances_are_ready = preprocess_pipelines.is_none_or(|pipelines| {
+            has_preprocess_bind_groups
+                && pipelines.pipelines_are_loaded(pipeline_cache, preprocessing_support)
+        });
+        if instances_are_ready && pipelines_are_compiled(phase, pipeline_cache) {
+            self.drawn_in_full.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Takes the picture from the view: the next frame draws it.
+    fn release(&mut self) {
+        self.picture = None;
+    }
+}
+
+/// Marks a mesh whose cast shadow changes with no change of its transform,
+/// of its mesh or of its material: one that a vertex shader moves with the
+/// time. Each shadow view of a point or spot light that shows it is drawn
+/// in each frame.
+#[derive(Component, Clone, Copy, Default, Debug)]
+pub struct AnimatedShadowCaster;
 
 /// The meshes whose cast shadow can differ from the one of the frame
 /// before with no change of a mesh or of a material: those whose transform
-/// or tag changed, and those that a skin or morph targets deform, which
-/// count as changed in each frame.
+/// or tag changed, those that lost their tag, their skin or their morph
+/// weights, and those that a skin or morph targets deform or that carry
+/// [`AnimatedShadowCaster`], which count as changed in each frame.
 ///
 /// The list is of one frame, in no order.
 #[derive(Resource, Default, Debug)]
@@ -113,13 +167,28 @@ pub fn extract_moved_shadow_casters(
                     Changed<MeshTag>,
                     With<SkinnedMesh>,
                     With<MeshMorphWeights>,
+                    With<AnimatedShadowCaster>,
                 )>,
             ),
         >,
     >,
+    (mut tags_removed, mut skins_removed, mut morph_weights_removed, mut animation_removed): (
+        Extract<RemovedComponents<MeshTag>>,
+        Extract<RemovedComponents<SkinnedMesh>>,
+        Extract<RemovedComponents<MeshMorphWeights>>,
+        Extract<RemovedComponents<AnimatedShadowCaster>>,
+    ),
 ) {
     moved_casters.0.clear();
-    moved_casters.0.extend(casters.iter().map(MainEntity::from));
+    moved_casters.0.extend(
+        casters
+            .iter()
+            .chain(tags_removed.read())
+            .chain(skins_removed.read())
+            .chain(morph_weights_removed.read())
+            .chain(animation_removed.read())
+            .map(MainEntity::from),
+    );
 }
 
 /// Takes the picture from each view of a point or spot light when a caster
@@ -147,7 +216,7 @@ pub fn release_shadow_views_of_changed_casters(
                     .any(|changed| casters.contains_key(changed))
             });
         if draws_a_changed_mesh {
-            held.0 = None;
+            held.release();
         }
     }
 }
@@ -157,8 +226,7 @@ pub fn release_shadow_views_of_changed_casters(
 /// other one out of the graph (see the module documentation).
 ///
 /// A view whose draw of this frame leaves out a caster stays in the graph
-/// until a draw is complete. A pipeline that is queued in this frame counts
-/// as not compiled, so such a view is drawn in one more frame.
+/// until a draw is in full.
 pub fn choose_shadow_views_to_draw(
     mut commands: Commands,
     mut views: Query<(
@@ -175,7 +243,6 @@ pub fn choose_shadow_views_to_draw(
     pending_shadow_queues: Res<PendingShadowQueues>,
     dirty_specializations: Res<DirtySpecializations>,
     moved_casters: Res<MovedShadowCasters>,
-    pipeline_cache: Res<PipelineCache>,
     mut changed_meshes: Local<Vec<MainEntity>>,
 ) {
     changed_meshes.clear();
@@ -194,13 +261,13 @@ pub fn choose_shadow_views_to_draw(
         // A light that the frame does not light the scene with has no
         // phase: no pass can draw its view, and its layer can go to
         // another light, so the view holds no picture.
-        let Some(phase) = shadow_render_phases.get(&retained_view_entity) else {
-            held.0 = None;
+        if !shadow_render_phases.contains_key(&retained_view_entity) {
+            held.release();
             if is_root_view {
                 commands.entity(view_entity).remove::<RootNonCameraView>();
             }
             continue;
-        };
+        }
 
         let picture = ShadowViewPicture::of(*layer, view);
         let casters = shadow_pipelines.get(&retained_view_entity);
@@ -215,17 +282,18 @@ pub fn choose_shadow_views_to_draw(
                         .iter()
                         .chain(&shown.removed_entities)
                         .any(|(_, mesh)| is_caster(mesh))
-                        || shows_any_caster(shown, &changed_meshes, is_caster)
+                        || shown.entities_gpu_culling.keys().any(is_caster)
+                        || shows_any_caster(&shown.entities_cpu_culling, &changed_meshes, is_caster)
                 });
-        // The draw of this frame leaves out no caster.
-        let is_complete = pending_shadow_queues
+        // The draw of this frame leaves out no caster that waits.
+        let no_caster_waits = pending_shadow_queues
             .get(&retained_view_entity)
-            .is_none_or(|pending| pending.current_frame.is_empty())
-            && pipelines_are_compiled(phase, &pipeline_cache);
-        let holds_picture = held.0 == Some(picture)
+            .is_none_or(|pending| pending.current_frame.is_empty());
+        let holds_picture = held.picture == Some(picture)
+            && *held.drawn_in_full.get_mut()
             && !casters_changed
             && !dirty_specializations.must_wipe_specializations_for_view(retained_view_entity)
-            && is_complete;
+            && no_caster_waits;
 
         if holds_picture {
             if is_root_view {
@@ -234,7 +302,8 @@ pub fn choose_shadow_views_to_draw(
             continue;
         }
 
-        held.0 = is_complete.then_some(picture);
+        held.picture = no_caster_waits.then_some(picture);
+        *held.drawn_in_full.get_mut() = false;
         if !is_root_view {
             commands
                 .entity(view_entity)
@@ -243,34 +312,26 @@ pub fn choose_shadow_views_to_draw(
     }
 }
 
-/// True when a view that shows the meshes `shown` shows one of `changed`,
-/// which is sorted, that is a caster.
+/// True when a view that shows the meshes `shown` shows one of `changed`
+/// that is a caster. Both lists are sorted by main entity.
 fn shows_any_caster(
-    shown: &RenderVisibleEntitiesClass,
+    shown: &[(Entity, MainEntity)],
     changed: &[MainEntity],
     is_caster: impl Fn(&MainEntity) -> bool,
 ) -> bool {
-    // Both lists are sorted by main entity: search the longer one for each
-    // entity of the shorter one.
-    let cpu_culled = &shown.entities_cpu_culling;
-    let shows_cpu_culled = if changed.len() <= cpu_culled.len() {
+    // Search the longer list for each entity of the shorter one.
+    if changed.len() <= shown.len() {
         changed.iter().any(|mesh| {
-            cpu_culled
+            shown
                 .binary_search_by_key(mesh, |(_, shown)| *shown)
                 .is_ok()
                 && is_caster(mesh)
         })
     } else {
-        cpu_culled
+        shown
             .iter()
             .any(|(_, mesh)| changed.binary_search(mesh).is_ok() && is_caster(mesh))
-    };
-
-    shows_cpu_culled
-        || (!shown.entities_gpu_culling.is_empty()
-            && changed
-                .iter()
-                .any(|mesh| shown.entities_gpu_culling.contains_key(mesh) && is_caster(mesh)))
+    }
 }
 
 /// True when each pipeline that the items of `phase` draw with is compiled.
@@ -303,26 +364,9 @@ fn pipelines_are_compiled(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_ecs::entity::Entity;
 
     fn main_entity(index: u32) -> MainEntity {
         MainEntity::from(Entity::from_raw_u32(index).unwrap())
-    }
-
-    /// A view that shows the CPU-culled meshes `cpu_culled` and the meshes
-    /// `gpu_culled`, which no CPU test culls.
-    fn view_of(cpu_culled: &[u32], gpu_culled: &[u32]) -> RenderVisibleEntitiesClass {
-        RenderVisibleEntitiesClass {
-            entities_cpu_culling: meshes(cpu_culled)
-                .into_iter()
-                .map(|mesh| (Entity::PLACEHOLDER, mesh))
-                .collect(),
-            entities_gpu_culling: gpu_culled
-                .iter()
-                .map(|index| (main_entity(*index), Entity::PLACEHOLDER))
-                .collect(),
-            ..Default::default()
-        }
     }
 
     /// The meshes of `indices`, sorted as the lists of a frame are: the
@@ -333,42 +377,38 @@ mod tests {
         meshes
     }
 
-    /// Whether `view` shows one of the meshes `changed` among the casters
-    /// `casters`.
-    fn shows_any(view: &RenderVisibleEntitiesClass, changed: &[u32], casters: &[u32]) -> bool {
+    /// Whether a view that shows the meshes `shown` shows one of the meshes
+    /// `changed` among the casters `casters`.
+    fn shows_any(shown: &[u32], changed: &[u32], casters: &[u32]) -> bool {
+        let shown: Vec<(Entity, MainEntity)> = meshes(shown)
+            .into_iter()
+            .map(|mesh| (Entity::PLACEHOLDER, mesh))
+            .collect();
         let casters = meshes(casters);
-        shows_any_caster(view, &meshes(changed), |mesh| casters.contains(mesh))
+        shows_any_caster(&shown, &meshes(changed), |mesh| casters.contains(mesh))
     }
 
     #[test]
-    fn a_view_shows_a_changed_caster_of_its_cpu_culled_list() {
-        let view = view_of(&[2, 5, 8, 11], &[]);
-        let each = [2, 5, 8, 11];
+    fn a_view_shows_a_changed_caster_of_its_list() {
+        let shown = [2, 5, 8, 11];
         // Fewer changed meshes than the view shows, and more.
-        assert!(shows_any(&view, &[1, 8], &each));
-        assert!(shows_any(&view, &[1, 3, 4, 5, 6, 7], &each));
-        assert!(!shows_any(&view, &[1, 9], &each));
-        assert!(!shows_any(&view, &[0, 1, 3, 4, 6, 7, 9, 10], &each));
-    }
-
-    #[test]
-    fn a_view_shows_a_changed_caster_that_no_cpu_test_culls() {
-        let view = view_of(&[2, 5], &[20]);
-        assert!(shows_any(&view, &[20], &[20]));
-        assert!(!shows_any(&view, &[21], &[20, 21]));
+        assert!(shows_any(&shown, &[1, 8], &shown));
+        assert!(shows_any(&shown, &[1, 3, 4, 5, 6, 7], &shown));
+        assert!(!shows_any(&shown, &[1, 9], &shown));
+        assert!(!shows_any(&shown, &[0, 1, 3, 4, 6, 7, 9, 10], &shown));
     }
 
     #[test]
     fn a_changed_mesh_that_casts_no_shadow_changes_no_view() {
-        let view = view_of(&[2, 5, 8, 11], &[20]);
-        assert!(!shows_any(&view, &[5, 20], &[2, 8, 11]));
-        assert!(!shows_any(&view, &[1, 2, 3, 4, 5, 6, 7, 8], &[11, 20]));
-        assert!(shows_any(&view, &[5, 8, 20], &[8]));
+        let shown = [2, 5, 8, 11];
+        assert!(!shows_any(&shown, &[5], &[2, 8, 11]));
+        assert!(!shows_any(&shown, &[1, 2, 3, 4, 5, 6, 7, 8], &[11]));
+        assert!(shows_any(&shown, &[5, 8], &[8]));
     }
 
     #[test]
     fn a_view_shows_no_changed_caster_when_none_changed_or_it_shows_none() {
-        assert!(!shows_any(&view_of(&[2, 5], &[20]), &[], &[2, 5, 20]));
-        assert!(!shows_any(&view_of(&[], &[]), &[2, 5], &[2, 5]));
+        assert!(!shows_any(&[2, 5], &[], &[2, 5]));
+        assert!(!shows_any(&[], &[2, 5], &[2, 5]));
     }
 }
