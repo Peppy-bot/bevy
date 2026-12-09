@@ -10,9 +10,7 @@ use bevy_camera::visibility::{
 };
 use bevy_camera::{Camera, Camera3d, RenderTarget, ShadowLodOrigin};
 use bevy_color::ColorToComponents;
-use bevy_core_pipeline::schedule::RootNonCameraView;
 use bevy_derive::{Deref, DerefMut};
-use bevy_ecs::schedule::ScheduleLabel;
 use bevy_ecs::system::SystemChangeTick;
 use bevy_ecs::{
     entity::{EntityHashMap, EntityHashSet},
@@ -2138,6 +2136,9 @@ pub fn prepare_lights(
 /// Creates six point shadow maps for a `RetainedViewEntity` identified by the `light_main_entity`
 /// and the six cube face rotation indices. These shadow maps are shared across
 /// all cameras.
+///
+/// `choose_shadow_views_to_draw` makes a view a root view of the render graph
+/// in each frame that changes its shadow map.
 fn create_point_shadow_maps(
     commands: &mut Commands,
     point_light_depth_attachments: &mut HashMap<u32, DepthStencilViewAttachment>,
@@ -2243,7 +2244,10 @@ fn create_point_shadow_maps(
                 face_index,
             },
             (*light_render_layers).clone(),
-            RootNonCameraView(Core3d.intern()),
+            ShadowMapLayer {
+                texture: point_light_depth_texture.texture.id(),
+                layer: base_array_layer,
+            },
         ));
 
         if !matches!(
@@ -2257,6 +2261,9 @@ fn create_point_shadow_maps(
 
 /// Creates the spot shadow map for a `RetainedViewEntity` identified by the `light_main_entity`.
 /// This shadow map is shared across all cameras.
+///
+/// `choose_shadow_views_to_draw` makes the view a root view of the render graph
+/// in each frame that changes its shadow map.
 fn create_spot_shadow_map(
     commands: &mut Commands,
     directional_light_depth_attachments: &mut HashMap<u32, DepthStencilViewAttachment>,
@@ -2336,7 +2343,10 @@ fn create_spot_shadow_map(
             light_entity: *light_entity,
         },
         (*light_render_layers).clone(),
-        RootNonCameraView(Core3d.intern()),
+        ShadowMapLayer {
+            texture: directional_light_depth_texture.texture.id(),
+            layer: base_array_layer,
+        },
     ));
 
     if !matches!(
@@ -3087,7 +3097,7 @@ fn point_or_spot_light_to_clusterable(point_light: &ExtractedPointLight) -> Clus
 
 /// Returns the [`RenderShadowMapVisibleEntities`] table corresponding to the
 /// given [`LightEntity`].
-fn get_shadow_map_visible_entities<'w, 's: 'w>(
+pub(crate) fn get_shadow_map_visible_entities<'w, 's: 'w>(
     shadow_map_visible_entities_query: &'w Query<'w, 's, &'_ RenderShadowMapVisibleEntities>,
     light_entity: &'_ LightEntity,
     extracted_view_light: &'_ ExtractedView,

@@ -415,9 +415,17 @@ impl Plugin for MaterialsPlugin {
                         specialize_shadows
                             .in_set(RenderSystems::Specialize)
                             .after(prepare_lights),
+                        release_shadow_views_of_changed_casters
+                            .in_set(RenderSystems::Specialize)
+                            .before(specialize_shadows),
                         queue_shadows.in_set(RenderSystems::QueueMeshes),
+                        choose_shadow_views_to_draw
+                            .in_set(RenderSystems::QueueMeshes)
+                            .after(queue_shadows),
                     ),
-                );
+                )
+                .init_resource::<MovedShadowCasters>()
+                .add_systems(ExtractSchedule, extract_moved_shadow_casters);
         }
     }
 }
