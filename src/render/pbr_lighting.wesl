@@ -643,6 +643,10 @@ fn point_light(
     let V = (*input).V;
 
     let light = &view_bindings::clustered_lights.data[light_id];
+    if any(P < (*light).bounds_min) || any(P > (*light).bounds_max) {
+        return vec3<f32>(0.0);
+    }
+
     let light_to_frag = (*light).position_radius.xyz - P;
     let L = normalize(light_to_frag);
     let distance_square = dot(light_to_frag, light_to_frag);

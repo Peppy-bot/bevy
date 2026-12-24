@@ -93,6 +93,8 @@ pub struct ExtractedPointLight {
     pub soft_shadows_enabled: bool,
     /// whether this point light contributes diffuse light to lightmapped meshes
     pub affects_lightmapped_mesh_diffuse: bool,
+    /// the box that holds the light while it casts no shadow map
+    pub unshadowed_bounds: UnshadowedLightBounds,
 }
 
 #[derive(Component, Debug)]
@@ -351,6 +353,7 @@ pub fn extract_lights(
                 &CubemapFrusta,
                 Option<&RenderLayers>,
                 Option<&VolumetricLight>,
+                Option<&UnshadowedLightBounds>,
             ),
             Or<(
                 Changed<PointLight>,
@@ -360,6 +363,7 @@ pub fn extract_lights(
                 Changed<RenderLayers>,
                 Changed<CubemapFrusta>,
                 Changed<VolumetricLight>,
+                Changed<UnshadowedLightBounds>,
             )>,
         >,
     >,
@@ -375,6 +379,7 @@ pub fn extract_lights(
                 &Frustum,
                 Option<&RenderLayers>,
                 Option<&VolumetricLight>,
+                Option<&UnshadowedLightBounds>,
             ),
             Or<(
                 Changed<SpotLight>,
@@ -384,6 +389,7 @@ pub fn extract_lights(
                 Changed<RenderLayers>,
                 Changed<Frustum>,
                 Changed<VolumetricLight>,
+                Changed<UnshadowedLightBounds>,
             )>,
         >,
     >,
@@ -482,6 +488,7 @@ pub fn extract_lights(
         frusta,
         maybe_render_layers,
         volumetric_light,
+        unshadowed_bounds,
     ) in point_lights.iter()
     {
         if !view_visibility.get() {
@@ -591,6 +598,7 @@ pub fn extract_lights(
             spot_light_angles: None,
             volumetric: volumetric_light.is_some(),
             affects_lightmapped_mesh_diffuse: point_light.affects_lightmapped_mesh_diffuse,
+            unshadowed_bounds: unshadowed_bounds.copied().unwrap_or_default(),
             #[cfg(feature = "experimental_pbr_pcss")]
             soft_shadows_enabled: point_light.soft_shadows_enabled,
             #[cfg(not(feature = "experimental_pbr_pcss"))]
@@ -614,6 +622,7 @@ pub fn extract_lights(
         frustum,
         maybe_render_layers,
         volumetric_light,
+        unshadowed_bounds,
     ) in spot_lights.iter()
     {
         if !view_visibility.get() {
@@ -730,6 +739,7 @@ pub fn extract_lights(
             spot_light_angles: Some((inner_angle, outer_angle)),
             volumetric: volumetric_light.is_some(),
             affects_lightmapped_mesh_diffuse: spot_light.affects_lightmapped_mesh_diffuse,
+            unshadowed_bounds: unshadowed_bounds.copied().unwrap_or_default(),
             #[cfg(feature = "experimental_pbr_pcss")]
             soft_shadows_enabled: spot_light.soft_shadows_enabled,
             #[cfg(not(feature = "experimental_pbr_pcss"))]
@@ -1374,6 +1384,13 @@ pub fn prepare_lights(
             }
         };
 
+        // A shadow map says by itself where its light goes.
+        let bounds = if flags.contains(PointLightFlags::SHADOW_MAPS_ENABLED) {
+            UnshadowedLightBounds::EVERYWHERE
+        } else {
+            light.unshadowed_bounds
+        };
+
         global_clusterable_object_meta
             .gpu_clustered_lights
             .add(GpuClusteredLight {
@@ -1400,6 +1417,8 @@ pub fn prepare_lights(
                 } else {
                     0.0
                 },
+                bounds_min: bounds.min.extend(0.0),
+                bounds_max: bounds.max.extend(0.0),
             });
         global_clusterable_object_meta
             .entity_to_index
@@ -1431,6 +1450,8 @@ pub fn prepare_lights(
                     decal_index: u32::MAX,
                     range: light.range,
                     soft_shadow_size: 0.0,
+                    bounds_min: UnshadowedLightBounds::EVERYWHERE.min.extend(0.0),
+                    bounds_max: UnshadowedLightBounds::EVERYWHERE.max.extend(0.0),
                 });
             global_clusterable_object_meta
                 .entity_to_index

@@ -13,6 +13,9 @@ struct ClusteredLight {
     shadow_map_near_z: f32,
     decal_index: u32,
     range: f32,
+    /// The box that holds the light while it casts no shadow map.
+    bounds_min: vec3<f32>,
+    bounds_max: vec3<f32>,
 };
 
 const POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT: u32                    = 1u << 0u;
@@ -126,7 +129,7 @@ struct ClusterOffsetsAndCounts {
 };
 @if(!AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
 struct ClusteredLights {
-    data: array<ClusteredLight, 204u>,
+    data: array<ClusteredLight, 146u>,
 };
 @if(!AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
 struct ClusterableObjectIndexLists {

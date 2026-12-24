@@ -28,7 +28,7 @@ pub(crate) mod gpu;
 
 // NOTE: this must be kept in sync with the same constants in
 // `mesh_view_types.wesl`.
-pub const MAX_UNIFORM_BUFFER_CLUSTERABLE_OBJECTS: usize = 204;
+pub const MAX_UNIFORM_BUFFER_CLUSTERABLE_OBJECTS: usize = 146;
 // Make sure that the clusterable object buffer doesn't overflow the maximum
 // size of a UBO on WebGL 2.
 const _: () =
@@ -131,6 +131,11 @@ pub struct GpuClusteredLight {
     pub(crate) decal_index: u32,
     /// The radius of the range that the light affects, used for clustering.
     pub(crate) range: f32,
+    /// The corner of the lowest coordinates of the box that holds the light
+    /// ([`UnshadowedLightBounds`](crate::UnshadowedLightBounds)); `w` is unused.
+    pub(crate) bounds_min: Vec4,
+    /// The corner of the highest coordinates of that box; `w` is unused.
+    pub(crate) bounds_max: Vec4,
 }
 
 /// Contains information about clusterable objects in the scene that's global:
@@ -835,8 +840,8 @@ impl ViewClusterBuffers {
 // platform: typically, on WebGL 2.
 //
 // NOTE: With uniform buffer max binding size as 16384 bytes
-// that means we can fit 204 clusterable objects in one uniform
-// buffer, which means the count can be at most 204 so it
+// that means we can fit 146 clusterable objects in one uniform
+// buffer, which means the count can be at most 146 so it
 // needs 9 bits.
 // The array of indices can also use u8 and that means the
 // offset in to the array of indices needs to be able to address
