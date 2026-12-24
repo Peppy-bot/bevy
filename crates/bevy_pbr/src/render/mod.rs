@@ -1,6 +1,7 @@
 mod fog;
 mod gpu_preprocess;
 mod light;
+mod light_bounds;
 pub(crate) mod mesh;
 mod mesh_bindings;
 mod mesh_view_bindings;
@@ -11,6 +12,7 @@ pub(crate) mod skin;
 pub use fog::*;
 pub use gpu_preprocess::*;
 pub use light::*;
+pub use light_bounds::*;
 pub use mesh::*;
 pub use mesh_bindings::MeshLayouts;
 pub use mesh_view_bindings::*;
