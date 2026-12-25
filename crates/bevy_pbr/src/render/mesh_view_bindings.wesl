@@ -68,8 +68,9 @@ const VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE: u32 = 64u;
 @if(!MULTISAMPLED && NORMAL_PREPASS)
 @group(0) @binding(18) var normal_prepass_texture: texture_2d<f32>;
 
-// Reads the depths of the shadow maps for the blocker search of PCSS.
-@if(DIRECTIONAL_PCSS || CLUSTERED_PCSS)
+// Reads the depths of the shadow maps for the blocker search of PCSS, and of
+// the depth buffer for the ray marches.
+@if(SHADOW_DEPTH_SAMPLER)
 @group(0) @binding(19) var shadow_depth_sampler: sampler;
 
 @if(DEFERRED_PREPASS)

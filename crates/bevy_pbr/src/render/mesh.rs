@@ -399,6 +399,7 @@ pub(crate) fn push_pcss_shader_defs(key: MeshPipelineKey, shader_defs: &mut Vec<
         if key.contains(MeshPipelineKey::CLUSTERED_PCSS) {
             shader_defs.push("CLUSTERED_PCSS".into());
         }
+        shader_defs.push("SHADOW_DEPTH_SAMPLER".into());
     }
     #[cfg(not(feature = "experimental_pbr_pcss"))]
     {
