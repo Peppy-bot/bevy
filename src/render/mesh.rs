@@ -392,9 +392,7 @@ pub(crate) fn push_pcss_shader_defs(key: MeshPipelineKey, shader_defs: &mut Vec<
         if key.contains(MeshPipelineKey::CLUSTERED_PCSS) {
             shader_defs.push("CLUSTERED_PCSS".into());
         }
-        if key.intersects(MeshPipelineKey::DIRECTIONAL_PCSS | MeshPipelineKey::CLUSTERED_PCSS) {
-            shader_defs.push("PCSS_SAMPLERS_AVAILABLE".into());
-        }
+        shader_defs.push("NON_FILTERING_SHADOW_SAMPLERS".into());
     }
     #[cfg(not(feature = "experimental_pbr_pcss"))]
     {

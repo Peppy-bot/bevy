@@ -22,7 +22,7 @@ enable wgpu_binding_array;
 @else
 @group(0) @binding(5) var directional_shadow_textures: texture_depth_2d_array;
 @group(0) @binding(6) var directional_shadow_textures_comparison_sampler: sampler_comparison;
-@if(DIRECTIONAL_PCSS || CLUSTERED_PCSS)
+@if(NON_FILTERING_SHADOW_SAMPLERS)
 @group(0) @binding(7) var directional_shadow_textures_linear_sampler: sampler;
 
 @if(AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3) {

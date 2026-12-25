@@ -15,6 +15,8 @@
 // at your option.
 
 import package::render::mesh_view_bindings::depth_prepass_texture;
+@if(NON_FILTERING_SHADOW_SAMPLERS && !MULTISAMPLED && !USE_DEPTH_SAMPLERS)
+import package::render::mesh_view_bindings::directional_shadow_textures_linear_sampler;
 import package::render::view_transformations::{
     direction_world_to_clip,
     ndc_to_uv,
@@ -74,6 +76,45 @@ fn depth_sample_nearest(uv: vec2<f32>, tex_size: vec2<f32>) -> f32 {
     return textureSampleLevel(depth_prepass_texture, depth_nearest_sampler, uv, 0u);
     @else
     return depth_sample_nearest_clamped(uv, tex_size);
+}
+
+/// The depths of the depth buffer at one point.
+struct SampledDepth {
+    linear: f32,
+    nearest: f32,
+}
+
+/// Reads the depths at `uv`. Where a non-filtering sampler is bound, one
+/// gather gives the four texels that hold both depths, at the values and
+/// with the arithmetic of the `textureLoad` helpers above. The gather samples
+/// the corner that the four texels share, half a texel away from any point
+/// where it would take others.
+fn depth_sample(uv: vec2<f32>, tex_size: vec2<f32>) -> SampledDepth {
+    @if(NON_FILTERING_SHADOW_SAMPLERS && !MULTISAMPLED && !USE_DEPTH_SAMPLERS) {
+        let coord = uv * tex_size - vec2(0.5);
+        let base = floor(coord);
+        let frac = coord - base;
+        // The texels in the order of the gather: (0, 1), (1, 1), (1, 0), (0, 0).
+        let texels = textureGather(
+            depth_prepass_texture,
+            directional_shadow_textures_linear_sampler,
+            (base + vec2(1.0)) / vec2<f32>(textureDimensions(depth_prepass_texture)),
+        );
+
+        let rows = mix(texels.wx, texels.zy, frac.x);
+        let is_next = floor(coord + vec2(0.5)) > base;
+        let nearest_row = select(texels.wz, texels.xy, is_next.y);
+        return SampledDepth(
+            mix(rows.x, rows.y, frac.y),
+            select(nearest_row.x, nearest_row.y, is_next.x),
+        );
+    }
+    @else {
+        return SampledDepth(
+            depth_sample_linear(uv, tex_size),
+            depth_sample_nearest(uv, tex_size),
+        );
+    }
 }
 
 // Main code
@@ -287,8 +328,9 @@ fn depth_raymarch_distance_fn_evaluate(
     // * The false occlusions due to duplo land are rejected because the ray stays above the smooth surface.
     // * The shrink-wrap surface is no longer continuous, so it's possible for rays to miss it.
 
-    let linear_depth = 1.0 / depth_sample_linear(interp_uv, (*distance_fn).depth_tex_size);
-    let unfiltered_depth = 1.0 / depth_sample_nearest(interp_uv, (*distance_fn).depth_tex_size);
+    let sampled = depth_sample(interp_uv, (*distance_fn).depth_tex_size);
+    let linear_depth = 1.0 / sampled.linear;
+    let unfiltered_depth = 1.0 / sampled.nearest;
 
     var max_depth: f32;
     var min_depth: f32;
