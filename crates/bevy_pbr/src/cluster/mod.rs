@@ -312,10 +312,13 @@ impl GpuClusteredLights {
         self.is_storage_buffer
     }
 
+    /// Adds a light, of which the buffer holds at most
+    /// [`Self::max_clustered_lights`].
     pub(crate) fn add(&mut self, light: GpuClusteredLight) {
-        if self.is_storage_buffer || self.data.len() < MAX_UNIFORM_BUFFER_CLUSTERABLE_OBJECTS {
-            self.data.push(light);
-        }
+        debug_assert!(self
+            .max_clustered_lights()
+            .is_none_or(|max| self.len() < max));
+        self.data.push(light);
     }
 
     pub(crate) fn write_buffer(
@@ -351,6 +354,8 @@ impl GpuClusteredLights {
         }
     }
 
+    /// How many lights the buffer holds at most; none for a storage buffer,
+    /// which grows with its lights.
     pub fn max_clustered_lights(&self) -> Option<usize> {
         if self.is_storage_buffer {
             None
