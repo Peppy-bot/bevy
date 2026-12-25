@@ -163,6 +163,9 @@ pub struct LightmapSlab {
     /// The GPU images in this slab.
     lightmaps: Vec<AllocatedLightmap>,
     free_slots_bitmask: u32,
+    /// How many times the GPU images of this slab changed: a bind group of the
+    /// slab holds for as long as this stays the same.
+    revision: u32,
 }
 
 struct AllocatedLightmap {
@@ -407,7 +410,13 @@ impl LightmapSlab {
                 })
                 .collect(),
             free_slots_bitmask: (1 << count) - 1,
+            revision: 0,
         }
+    }
+
+    /// How many times the GPU images of this slab changed.
+    pub(crate) fn revision(&self) -> u32 {
+        self.revision
     }
 
     fn is_full(&self) -> bool {
@@ -429,7 +438,8 @@ impl LightmapSlab {
         self.lightmaps[usize::from(index)] = AllocatedLightmap {
             gpu_image,
             asset_id: None,
-        }
+        };
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn remove(&mut self, fallback_images: &FallbackImage, index: LightmapSlotIndex) {
@@ -437,6 +447,7 @@ impl LightmapSlab {
             gpu_image: fallback_images.d2.clone(),
             asset_id: None,
         };
+        self.revision = self.revision.wrapping_add(1);
         self.free_slots_bitmask |= 1 << u32::from(index);
     }
 

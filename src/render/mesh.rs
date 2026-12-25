@@ -13,7 +13,7 @@ use bevy_core_pipeline::{
     core_3d::{AlphaMask3d, Opaque3d, Transparent3d, CORE_3D_DEPTH_FORMAT},
     deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
     oit::prepare_oit_buffers,
-    prepass::MotionVectorPrepass,
+    prepass::{AlphaMask3dPrepass, MotionVectorPrepass, Opaque3dPrepass},
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_diagnostic::FrameCount;
@@ -3856,13 +3856,59 @@ impl SpecializedMeshPipeline for MeshPipeline {
 /// If GPU mesh preprocessing isn't in use, these are global to the scene. If
 /// GPU mesh preprocessing is in use, these are specific to a single phase.
 pub struct MeshPhaseBindGroups {
-    /// Map metadata slab id to model-only bind group.
-    model_only: HashMap<MeshSlabId, BindGroup>,
+    /// Map metadata slab id to the bind groups of the meshes with no skin and
+    /// no morph targets, which last from frame to frame.
+    unskinned: HashMap<MeshSlabId, UnskinnedMeshBindGroups>,
+    /// The `unskinned` of the frame before. Each phase has two buffers of
+    /// instances, which change places in each frame
+    /// ([`gpu_preprocessing::collect_buffers_for_phase`]), so what this frame
+    /// binds, the frame before the last one bound.
+    unskinned_of_other_frame: HashMap<MeshSlabId, UnskinnedMeshBindGroups>,
     /// Map metadata slab id to skinned bind group.
     skinned: HashMap<MeshSlabId, MeshBindGroupPair>,
     /// Bind groups for meshes with morph targets.
     morph_targets: MeshMorphTargetBindGroups,
-    lightmaps: HashMap<(MeshSlabId, LightmapSlabIndex), BindGroup>,
+}
+
+/// The bind groups of the meshes of one phase and one metadata slab that have
+/// no skin and no morph targets.
+///
+/// They bind the same buffers and the same lightmaps in every other frame, so
+/// each is created again only in a frame that changes what it binds. A device
+/// without binding arrays has one bind group per lightmap, and in a browser
+/// each creation is a call out of WebAssembly and a message to the GPU
+/// process.
+struct UnskinnedMeshBindGroups {
+    /// The buffers that each of these bind groups binds.
+    buffers: BoundMeshBuffers,
+    model_only: BindGroup,
+    /// The bind group of each lightmap slab, by [`LightmapSlabIndex`].
+    lightmaps: Vec<LightmapBindGroup>,
+}
+
+/// The bind group of one lightmap slab.
+struct LightmapBindGroup {
+    /// The revision of the slab whose lightmaps the bind group binds
+    /// ([`LightmapSlab::revision`]).
+    revision: u32,
+    bind_group: BindGroup,
+}
+
+/// The buffers that the bind groups of unskinned meshes bind: the instances
+/// of the phase and the metadata of the meshes of a slab.
+#[derive(PartialEq)]
+struct BoundMeshBuffers {
+    /// None for instances on the path that preprocesses meshes on the CPU,
+    /// whose buffer can be a uniform buffer that has no id.
+    instances: Option<BufferId>,
+    metadata: BufferId,
+}
+
+impl BoundMeshBuffers {
+    /// Whether the bind groups that bind `self` also bind `current`.
+    fn still_bind(&self, current: &Self) -> bool {
+        self.instances.is_some() && self == current
+    }
 }
 
 /// Stores bind groups for each mesh with morph targets.
@@ -3932,22 +3978,30 @@ impl MeshPhaseBindGroups {
     /// explicitly.
     pub fn new(render_device: &RenderDevice) -> MeshPhaseBindGroups {
         MeshPhaseBindGroups {
-            model_only: HashMap::default(),
+            unskinned: HashMap::default(),
+            unskinned_of_other_frame: HashMap::default(),
             skinned: HashMap::default(),
             morph_targets: if skins_use_uniform_buffers(&render_device.limits()) {
                 MeshMorphTargetBindGroups::Uniform(HashMap::default())
             } else {
                 MeshMorphTargetBindGroups::Storage(HashMap::default())
             },
-            lightmaps: HashMap::default(),
         }
     }
 
-    pub fn reset(&mut self) {
-        self.model_only.clear();
+    /// Takes up the bind groups of the frame before the last one, and lets go
+    /// of those that do not last: those of the meshes with a skin or morph
+    /// targets, and those of the metadata slabs that `mesh_allocator` no longer
+    /// has.
+    fn begin_frame(&mut self, mesh_allocator: &MeshAllocator) {
         self.skinned.clear();
         self.morph_targets.clear();
-        self.lightmaps.clear();
+        core::mem::swap(&mut self.unskinned, &mut self.unskinned_of_other_frame);
+        self.unskinned.retain(|slab_id, _| {
+            mesh_allocator
+                .metadata_slabs()
+                .any(|metadata_slab_id| metadata_slab_id == *slab_id)
+        });
     }
 
     /// Get the appropriate `BindGroup` for `RenderMesh` with the given keys.
@@ -4001,12 +4055,16 @@ impl MeshPhaseBindGroups {
                 .skinned
                 .get(&metadata_slab_id)
                 .map(|bind_group_pair| bind_group_pair.get(motion_vectors)),
-            (false, MeshMorphBindGroupKey::NoMorphTargets, Some(lightmap_slab)) => {
-                self.lightmaps.get(&(metadata_slab_id, lightmap_slab))
-            }
-            (false, MeshMorphBindGroupKey::NoMorphTargets, None) => {
-                self.model_only.get(&metadata_slab_id)
-            }
+            (false, MeshMorphBindGroupKey::NoMorphTargets, Some(lightmap_slab)) => self
+                .unskinned
+                .get(&metadata_slab_id)?
+                .lightmaps
+                .get(usize::from(lightmap_slab))
+                .map(|lightmap| &lightmap.bind_group),
+            (false, MeshMorphBindGroupKey::NoMorphTargets, None) => self
+                .unskinned
+                .get(&metadata_slab_id)
+                .map(|unskinned| &unskinned.model_only),
         }
     }
 }
@@ -4079,12 +4137,14 @@ pub fn prepare_mesh_bind_groups(
                 )
             }
         };
-        cpu_preprocessing_mesh_bind_groups.reset();
+        cpu_preprocessing_mesh_bind_groups.begin_frame(&mesh_allocator);
 
         // In this path, we only have a single set of bind groups for all phases.
         prepare_mesh_bind_groups_for_phase(
             &mut cpu_preprocessing_mesh_bind_groups,
             instance_data_binding,
+            None,
+            &render_lightmaps.slabs,
             &meshes,
             &mesh_pipeline,
             &render_device,
@@ -4124,12 +4184,21 @@ pub fn prepare_mesh_bind_groups(
             };
             let groups = gpu_preprocessing_mesh_bind_groups
                 .entry(*phase_type_id)
-                .or_insert(MeshPhaseBindGroups::new(&render_device));
-            groups.reset();
+                .or_insert_with(|| MeshPhaseBindGroups::new(&render_device));
+            groups.begin_frame(&mesh_allocator);
 
             prepare_mesh_bind_groups_for_phase(
                 groups,
                 instance_data_binding,
+                batched_phase_instance_buffers
+                    .data_buffer
+                    .buffer()
+                    .map(Buffer::id),
+                if phase_reads_lightmaps(*phase_type_id) {
+                    &render_lightmaps.slabs
+                } else {
+                    &[]
+                },
                 &meshes,
                 &mesh_pipeline,
                 &render_device,
@@ -4149,10 +4218,26 @@ pub fn prepare_mesh_bind_groups(
     }
 }
 
-/// Creates the per-mesh bind groups for each type of mesh, for a single phase.
+/// Whether the pipelines of the phase `phase` read the lightmap of a mesh: the
+/// passes that write depth alone, the shadow maps and the forward prepass,
+/// read none, and bind each mesh with no lightmap.
+fn phase_reads_lightmaps(phase: TypeId) -> bool {
+    ![
+        TypeId::of::<Shadow>(),
+        TypeId::of::<Opaque3dPrepass>(),
+        TypeId::of::<AlphaMask3dPrepass>(),
+    ]
+    .contains(&phase)
+}
+
+/// Creates the per-mesh bind groups for each type of mesh, for a single phase:
+/// those of the meshes with no skin and no morph targets only where the frame
+/// changes what they bind.
 fn prepare_mesh_bind_groups_for_phase(
     groups: &mut MeshPhaseBindGroups,
     model: BindingResource,
+    instances: Option<BufferId>,
+    lightmap_slabs: &[LightmapSlab],
     meshes: &RenderAssets<RenderMesh>,
     mesh_pipeline: &MeshPipeline,
     render_device: &RenderDevice,
@@ -4170,10 +4255,29 @@ fn prepare_mesh_bind_groups_for_phase(
         let metadata_buffer = mesh_allocator
             .buffer_for_slab(metadata_slab_id)
             .unwrap_or(&metadata_fallback_buffer.buffer);
-        groups.model_only.insert(
-            metadata_slab_id,
-            layouts.model_only(render_device, pipeline_cache, &model, metadata_buffer),
-        );
+        let buffers = BoundMeshBuffers {
+            instances,
+            metadata: metadata_buffer.id(),
+        };
+        if !groups
+            .unskinned
+            .get(&metadata_slab_id)
+            .is_some_and(|unskinned| unskinned.buffers.still_bind(&buffers))
+        {
+            groups.unskinned.insert(
+                metadata_slab_id,
+                UnskinnedMeshBindGroups {
+                    buffers,
+                    model_only: layouts.model_only(
+                        render_device,
+                        pipeline_cache,
+                        &model,
+                        metadata_buffer,
+                    ),
+                    lightmaps: Vec::new(),
+                },
+            );
+        }
 
         // Create the skinned mesh bind group with the current and previous buffers
         // (the latter being for motion vector computation).
@@ -4239,23 +4343,36 @@ fn prepare_mesh_bind_groups_for_phase(
             }
         }
 
-        // Create lightmap bindgroups. There will be one bindgroup for each slab.
-        let bindless_supported = render_lightmaps.bindless_supported;
-        for (lightmap_slab_id, lightmap_slab) in render_lightmaps.slabs.iter().enumerate() {
-            groups.lightmaps.insert(
-                (
-                    metadata_slab_id,
-                    LightmapSlabIndex(NonMaxU32::new(lightmap_slab_id as u32).unwrap()),
-                ),
-                layouts.lightmapped(
+        // Create the lightmap bind groups, one for each slab, where the slab
+        // changed since its bind group was created.
+        let Some(unskinned) = groups.unskinned.get_mut(&metadata_slab_id) else {
+            continue;
+        };
+        unskinned.lightmaps.truncate(lightmap_slabs.len());
+        for (index, lightmap_slab) in lightmap_slabs.iter().enumerate() {
+            let revision = lightmap_slab.revision();
+            if unskinned
+                .lightmaps
+                .get(index)
+                .is_some_and(|lightmap| lightmap.revision == revision)
+            {
+                continue;
+            }
+            let lightmap = LightmapBindGroup {
+                revision,
+                bind_group: layouts.lightmapped(
                     render_device,
                     pipeline_cache,
                     &model,
                     metadata_buffer,
                     lightmap_slab,
-                    bindless_supported,
+                    render_lightmaps.bindless_supported,
                 ),
-            );
+            };
+            match unskinned.lightmaps.get_mut(index) {
+                Some(kept) => *kept = lightmap,
+                None => unskinned.lightmaps.push(lightmap),
+            }
         }
     }
 
@@ -4542,7 +4659,7 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshViewEmptyBindGrou
 pub struct SetMeshBindGroup<const I: usize>;
 impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
     type Param = (
-        SRes<RenderDevice>,
+        SRes<MeshPipeline>,
         SRes<MeshBindGroups>,
         SRes<RenderMeshInstances>,
         SRes<SkinUniforms>,
@@ -4560,7 +4677,7 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
         has_motion_vector_prepass: bool,
         _item_query: Option<()>,
         (
-            render_device,
+            mesh_pipeline,
             bind_groups,
             mesh_instances,
             skin_uniforms,
@@ -4586,7 +4703,9 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
         let metadata_slab_id = mesh_slabs
             .and_then(|slabs| slabs.metadata_slab_id)
             .unwrap_or(metadata_fallback_buffer.slab_id);
-        let skins_use_uniform_buffers = skins_use_uniform_buffers(&render_device.limits());
+        // The pipeline read this off the limits of the device once: in a browser,
+        // each read of the limits is a call out of WebAssembly for each limit.
+        let skins_use_uniform_buffers = mesh_pipeline.skins_use_uniform_buffers;
 
         let current_skin_byte_offset = skin_uniforms.skin_byte_offset(*entity);
 
@@ -4624,10 +4743,16 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetMeshBindGroup<I> {
 
         let is_skinned = current_skin_byte_offset.is_some();
 
-        let lightmap_slab_index = lightmaps
-            .render_lightmaps
-            .get(entity)
-            .map(|render_lightmap| render_lightmap.slab_index);
+        // With no lightmap, the meshes of a pass that writes depth alone share one
+        // bind group, which the pass then sets once.
+        let lightmap_slab_index = if phase_reads_lightmaps(TypeId::of::<P>()) {
+            lightmaps
+                .render_lightmaps
+                .get(entity)
+                .map(|render_lightmap| render_lightmap.slab_index)
+        } else {
+            None
+        };
 
         let Some(mesh_phase_bind_groups) = (match *bind_groups {
             MeshBindGroups::CpuPreprocessing(ref mesh_phase_bind_groups) => {

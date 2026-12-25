@@ -1170,15 +1170,14 @@ pub(crate) fn specialize_prepass_material_meshes(
                     mesh_key |= MeshPipelineKey::DEFERRED_PREPASS;
                 }
 
-                if let Some(lightmap) = render_lightmaps.render_lightmaps.get(visible_entity) {
-                    // Even though we don't use the lightmap in the forward prepass, the
-                    // `SetMeshBindGroup` render command will bind the data for it. So
-                    // we need to include the appropriate flag in the mesh pipeline key
-                    // to ensure that the necessary bind group layout entries are
-                    // present.
+                // The deferred prepass alone reads the lightmap: `SetMeshBindGroup`
+                // binds none in the forward prepass.
+                if deferred
+                    && let Some(lightmap) = render_lightmaps.render_lightmaps.get(visible_entity)
+                {
                     mesh_key |= MeshPipelineKey::LIGHTMAPPED;
 
-                    if lightmap.bicubic_sampling && deferred {
+                    if lightmap.bicubic_sampling {
                         mesh_key |= MeshPipelineKey::LIGHTMAP_BICUBIC_SAMPLING;
                     }
                 }

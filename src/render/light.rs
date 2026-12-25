@@ -2481,7 +2481,6 @@ pub(crate) struct SpecializeShadowsSystemParam<'w, 's> {
     render_materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
     render_material_instances: Res<'w, RenderMaterialInstances>,
     shadow_render_phases: Res<'w, ViewBinnedRenderPhases<Shadow>>,
-    render_lightmaps: Res<'w, RenderLightmaps>,
     view_light_entities: Query<'w, 's, (&'static LightEntity, &'static ExtractedView)>,
     shadow_map_visible_entities_query: Query<'w, 's, &'static RenderShadowMapVisibleEntities>,
     light_key_cache: Res<'w, LightKeyCache>,
@@ -2506,7 +2505,6 @@ pub(crate) fn specialize_shadows(
             render_materials,
             render_material_instances,
             shadow_render_phases,
-            render_lightmaps,
             view_light_entities,
             shadow_map_visible_entities_query,
             light_key_cache,
@@ -2621,18 +2619,6 @@ pub(crate) fn specialize_shadows(
 
                 let mut mesh_key =
                     *light_key | MeshPipelineKey::from_bits_retain(mesh.key_bits.bits());
-
-                // Even though we don't use the lightmap in the shadow map, the
-                // `SetMeshBindGroup` render command will bind the data for it. So
-                // we need to include the appropriate flag in the mesh pipeline key
-                // to ensure that the necessary bind group layout entries are
-                // present.
-                if render_lightmaps
-                    .render_lightmaps
-                    .contains_key(visible_entity)
-                {
-                    mesh_key |= MeshPipelineKey::LIGHTMAPPED;
-                }
 
                 mesh_key |= match material.properties.alpha_mode {
                     AlphaMode::Mask(_)
