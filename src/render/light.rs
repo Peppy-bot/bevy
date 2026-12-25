@@ -1285,13 +1285,27 @@ pub fn prepare_lights(
     // - point-light vs spot-light, so that we can iterate point lights and spot lights in contiguous blocks in the fragment shader,
     // - then those with shadows enabled first, so that the index can be used to render at most `point_light_shadow_maps_count`
     //   point light shadows and `spot_light_shadow_maps_count` spot light shadow maps,
-    // - then by entity as a stable key to ensure that a consistent set of lights are chosen if the light count limit is exceeded.
+    // - then by main-world entity as a stable key to ensure that a consistent set of lights are chosen if the light count limit is exceeded.
+    //   `assign_objects_to_clusters` cuts its list in this same order, so the clusters name the lights that are kept here and no other.
     point_light_entities.sort_by_cached_key(|entity| {
+        let (_, main_entity, light, ..) = point_lights.get(*entity).unwrap();
         (
-            point_or_spot_light_to_clusterable(point_lights.get(*entity).unwrap().2).ordering(),
-            *entity,
+            point_or_spot_light_to_clusterable(light).ordering(),
+            *main_entity,
         )
     });
+
+    // A light past the end of the buffer takes no index and no shadow map.
+    let max_clustered_lights = global_clusterable_object_meta
+        .gpu_clustered_lights
+        .max_clustered_lights()
+        .unwrap_or(usize::MAX);
+    for dropped_light in
+        point_light_entities.drain(max_clustered_lights.min(point_light_entities.len())..)
+    {
+        let (_, _, _, mut light_view_entities, ..) = point_lights.get_mut(dropped_light).unwrap();
+        despawn_entities(&mut commands, mem::take(&mut light_view_entities.0));
+    }
 
     // Sort lights by
     // - those with volumetric (and shadows) enabled first, so that the
