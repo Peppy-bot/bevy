@@ -12,8 +12,8 @@ use bevy_light::{
 use bevy_math::{uvec4, UVec3, UVec4, Vec4};
 use bevy_render::{
     render_resource::{
-        BindingResource, BufferBindingType, BufferUsages, DownlevelFlags, RawBufferVec, ShaderSize,
-        ShaderType, StorageBuffer, UniformBuffer,
+        BindingResource, Buffer, BufferBindingType, BufferUsages, DownlevelFlags, RawBufferVec,
+        ShaderSize, ShaderType, StorageBuffer, UniformBuffer,
     },
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     sync_world::{MainEntity, RenderEntity},
@@ -748,6 +748,27 @@ impl ViewClusterBindings {
                     .extend(iter::repeat_n(0, elements));
                 self.n_indices += elements;
             }
+        }
+    }
+
+    /// Whether these are storage buffers with room for exactly `clusters`
+    /// clusters ([`Self::reserve_clusters`]) and `elements` indices
+    /// ([`Self::reserve_indices`]).
+    fn is_reserved_for(&self, clusters: usize, elements: usize) -> bool {
+        matches!(self.buffers, ViewClusterBuffers::Storage { .. })
+            && self.n_offsets == clusters
+            && self.n_indices == elements
+    }
+
+    /// The storage buffer that holds the offset and counts of each cluster;
+    /// none before it is written, and none for uniform buffers.
+    fn storage_offsets_and_counts_buffer(&self) -> Option<&Buffer> {
+        match &self.buffers {
+            ViewClusterBuffers::Uniform { .. } => None,
+            ViewClusterBuffers::Storage {
+                cluster_offsets_and_counts,
+                ..
+            } => cluster_offsets_and_counts.buffer(),
         }
     }
 
