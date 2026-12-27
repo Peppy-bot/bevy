@@ -173,6 +173,33 @@ fn calculate_tbn_mikktspace(world_normal: vec3<f32>, world_tangent: vec4<f32>) -
     return mat3x3(T, B, N);
 }
 
+/// The perceptual roughness of a surface of `perceptual_roughness` under a
+/// texel of its normal map of alpha `normal_map_alpha`, which holds how far the
+/// normals that the texel averages spread.
+///
+/// The mean of unit normals that differ is shorter than 1, by which Toksvig
+/// (2005, "Mipmapping Normal Maps") widens a Blinn-Phong lobe. Here,
+/// `v = 1 - length(mean)^2`, the variance of the normals, adds to the square of
+/// the width of the GGX lobe: an approximation, close while the normals spread
+/// little. The alpha is `1 - v^(1/4)`, on the scale of the perceptual roughness,
+/// so 8 bits resolve the spread that a glossy surface shows. An alpha of 1
+/// leaves the roughness as it is.
+///
+/// `normal_map_scale` scales the slopes of the normals, so it scales their
+/// variance by its square.
+fn widen_roughness(
+    perceptual_roughness: f32,
+    normal_map_alpha: f32,
+    normal_map_scale: f32,
+) -> f32 {
+    let widths = vec2<f32>(
+        perceptual_roughness,
+        (1.0 - normal_map_alpha) * sqrt(abs(normal_map_scale)),
+    );
+    let squared = widths * widths;
+    return min(sqrt(sqrt(dot(squared, squared))), 1.0);
+}
+
 fn apply_normal_mapping(
     standard_material_flags: u32,
     TBN: mat3x3<f32>,
