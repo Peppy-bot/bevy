@@ -19,15 +19,15 @@
 //! * a caster of the view moved ([`MovedShadowCasters`]);
 //! * the mesh or the material of a caster of the view changed, by handle or
 //!   by content, or a mesh that the view shows became a caster
-//!   ([`DirtySpecializations`]);
+//!   ([`DirtySpecializations`], [`PendingShadowQueues`]);
 //! * one of its casters is culled on the GPU alone (`NoCpuCulling`): what
 //!   the GPU reads to cull it is in no list of a frame;
 //! * its last draw left out a caster that the next draw can show: one that
 //!   waits for its material or for its mesh instance
 //!   ([`PendingShadowQueues`]), or it was no draw in full
 //!   ([`HeldShadowView::note_draw`]). A mesh whose vertices are not on the
-//!   GPU waits in no queue: no draw shows it until they arrive, which
-//!   [`DirtySpecializations`] tells.
+//!   GPU is no such caster: no draw shows it until they arrive, which makes
+//!   it a caster.
 //!
 //! A view is a root view of the render graph through its
 //! [`RootNonCameraView`]. [`choose_shadow_views_to_draw`] gives that marker
@@ -52,6 +52,8 @@ use bevy_mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh, Mesh3d, MeshTag}
 use bevy_render::{
     batching::gpu_preprocessing::GpuPreprocessingSupport,
     camera::DirtySpecializations,
+    mesh::RenderMesh,
+    render_asset::RenderAssets,
     render_phase::{BinnedRenderPhase, ViewBinnedRenderPhases},
     render_resource::{CachedRenderPipelineId, PipelineCache, TextureId},
     sync_world::MainEntity,
@@ -241,6 +243,8 @@ pub fn choose_shadow_views_to_draw(
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
     shadow_pipelines: Res<SpecializedShadowMaterialPipelineCache>,
     pending_shadow_queues: Res<PendingShadowQueues>,
+    render_mesh_instances: Res<RenderMeshInstances>,
+    render_meshes: Res<RenderAssets<RenderMesh>>,
     dirty_specializations: Res<DirtySpecializations>,
     moved_casters: Res<MovedShadowCasters>,
     mut changed_meshes: Local<Vec<MainEntity>>,
@@ -254,6 +258,12 @@ pub fn choose_shadow_views_to_draw(
     );
     changed_meshes.sort_unstable();
     changed_meshes.dedup();
+
+    let has_no_vertices = |mesh: &MainEntity| {
+        render_mesh_instances
+            .render_mesh_queue_data(*mesh)
+            .is_some_and(|instance| render_meshes.get(instance.mesh_asset_id()).is_none())
+    };
 
     for (view_entity, light_entity, view, layer, mut held, is_root_view) in &mut views {
         let retained_view_entity = view.retained_view_entity;
@@ -285,13 +295,20 @@ pub fn choose_shadow_views_to_draw(
                         || shown.entities_gpu_culling.keys().any(is_caster)
                         || shows_any_caster(&shown.entities_cpu_culling, &changed_meshes, is_caster)
                 });
+        let pending = pending_shadow_queues.get(&retained_view_entity);
         // The draw of this frame leaves out no caster that waits.
-        let no_caster_waits = pending_shadow_queues
-            .get(&retained_view_entity)
-            .is_none_or(|pending| pending.current_frame.is_empty());
+        let no_caster_waits = pending.is_none_or(|pending| {
+            pending
+                .current_frame
+                .iter()
+                .all(|(_, mesh)| has_no_vertices(mesh))
+        });
+        let a_pending_mesh_became_a_caster = pending
+            .is_some_and(|pending| pending.prev_frame.iter().any(|(_, mesh)| is_caster(mesh)));
         let holds_picture = held.picture == Some(picture)
             && *held.drawn_in_full.get_mut()
             && !casters_changed
+            && !a_pending_mesh_became_a_caster
             && !dirty_specializations.must_wipe_specializations_for_view(retained_view_entity)
             && no_caster_waits;
 
