@@ -366,6 +366,32 @@ pbr_input.material.uv_transform = uv_transform;
                 metallic *= metallic_roughness.b;
             }
         }
+        // The normal map, ahead of all that reads the roughness: the spread of
+        // the normals that its texel averages widens it. A pass that takes its
+        // normals from the prepass reads the map for that spread alone.
+@if(VERTEX_UVS && VERTEX_TANGENTS && STANDARD_MATERIAL_NORMAL_MAP)
+        var normal_map_texel: vec4<f32>;
+@if(VERTEX_UVS && VERTEX_TANGENTS && STANDARD_MATERIAL_NORMAL_MAP) {
+        @if(BINDLESS)
+        let texture = bindless_textures_2d[material_indices[slot].normal_map_texture];
+        @else
+        let texture = pbr_bindings::normal_map_texture;
+        @if(BINDLESS)
+        let sampler_ = bindless_samplers_filtering[material_indices[slot].normal_map_sampler];
+        @else
+        let sampler_ = pbr_bindings::normal_map_sampler;
+        @if(STANDARD_MATERIAL_NORMAL_MAP_UV_B)
+        let coords = uv_b;
+        @else
+        let coords = uv;
+        @if(MESHLET_MESH_MATERIAL_PASS)
+        normal_map_texel = textureSampleGrad(texture, sampler_, coords, bias.ddx_uv, bias.ddy_uv);
+        @else
+        normal_map_texel = textureSampleBias(texture, sampler_, coords, bias.mip_bias);
+        if (flags & pbr_types::STANDARD_MATERIAL_FLAGS_NORMAL_MAP_SPREAD_BIT) != 0u {
+            perceptual_roughness = pbr_functions::widen_roughness(perceptual_roughness, normal_map_texel.a);
+        }
+}
         pbr_input.material.metallic = metallic;
         pbr_input.material.perceptual_roughness = perceptual_roughness;
 
@@ -570,29 +596,12 @@ pbr_input.material.uv_transform = uv_transform;
 
 @if(VERTEX_UVS && VERTEX_TANGENTS && STANDARD_MATERIAL_NORMAL_MAP) {
 
-        @if(BINDLESS)
-        let texture = bindless_textures_2d[material_indices[slot].normal_map_texture];
-        @else
-        let texture = pbr_bindings::normal_map_texture;
-        @if(BINDLESS)
-        let sampler_ = bindless_samplers_filtering[material_indices[slot].normal_map_sampler];
-        @else
-        let sampler_ = pbr_bindings::normal_map_sampler;
-        @if(STANDARD_MATERIAL_NORMAL_MAP_UV_B)
-        let coords = uv_b;
-        @else
-        let coords = uv;
-        @if(MESHLET_MESH_MATERIAL_PASS)
-        let Nt = textureSampleGrad(texture, sampler_, coords, bias.ddx_uv, bias.ddy_uv).rgb;
-        @else
-        let Nt = textureSampleBias(texture, sampler_, coords, bias.mip_bias).rgb;
-
         pbr_input.N = pbr_functions::apply_normal_mapping(
             flags,
             TBN,
             double_sided,
             is_logically_front,
-            Nt,
+            normal_map_texel.rgb,
         );
 
 }
