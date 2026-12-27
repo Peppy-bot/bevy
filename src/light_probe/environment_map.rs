@@ -30,10 +30,11 @@
 //! The Khronos Group has [several pre-filtered environment maps] available for
 //! you to use.
 //!
-//! Currently, reflection probes (i.e. environment maps attached to light
-//! probes) use binding arrays (also known as bindless textures) and
-//! consequently aren't supported on WebGL2 or WebGPU. Environment
-//! maps attached to views are, however, supported on all platforms.
+//! Several reflection probes (i.e. environment maps attached to light probes)
+//! in one view need binding arrays (also known as bindless textures). Without
+//! them, as on WebGL2 and WebGPU, a view binds one environment map: its own or,
+//! when it has none, that of the first reflection probe, which is then sampled
+//! without parallax correction.
 //!
 //! [split-sum approximation]: https://cdn2.unrealengine.com/Resources/files/2013SiggraphPresentationsNotes-26915738.pdf
 //!
@@ -51,7 +52,7 @@ use bevy_ecs::{
 use bevy_extract::extract_instances::ExtractInstance;
 use bevy_image::Image;
 use bevy_light::{EnvironmentMapLight, ParallaxCorrection};
-use bevy_math::{Affine3A, Quat, Vec3};
+use bevy_math::{Quat, Vec3};
 use bevy_render::{
     render_asset::RenderAssets,
     render_resource::{
@@ -334,11 +335,6 @@ impl LightProbeComponent for EnvironmentMapLight {
         };
 
         render_view_light_probes
-    }
-
-    fn get_world_from_light_matrix(&self, original_transform: &Affine3A) -> Affine3A {
-        // Take the `rotation` field into account.
-        *original_transform * Affine3A::from_quat(self.rotation)
     }
 
     fn parallax_correction_bounds(
