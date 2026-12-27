@@ -30,10 +30,10 @@
 //! The Khronos Group has [several pre-filtered environment maps] available for
 //! you to use.
 //!
-//! Currently, reflection probes (i.e. environment maps attached to light
-//! probes) use binding arrays (also known as bindless textures) and
-//! consequently aren't supported on WebGL2 or WebGPU. Environment
-//! maps attached to views are, however, supported on all platforms.
+//! Several reflection probes (i.e. environment maps attached to light probes)
+//! in one view need binding arrays (also known as bindless textures). Without
+//! them, as on WebGL2 and WebGPU, a view binds one environment map: its own or,
+//! when it has none, that of the first reflection probe.
 //!
 //! [split-sum approximation]: https://cdn2.unrealengine.com/Resources/files/2013SiggraphPresentationsNotes-26915738.pdf
 //!
@@ -45,13 +45,14 @@
 
 use bevy_asset::AssetId;
 use bevy_ecs::{
+    component::Component,
     query::{QueryData, QueryItem},
     system::lifetimeless::Read,
 };
 use bevy_extract::extract_instances::ExtractInstance;
 use bevy_image::Image;
 use bevy_light::{EnvironmentMapLight, ParallaxCorrection};
-use bevy_math::{Affine3A, Quat, Vec3};
+use bevy_math::{Quat, Vec3};
 use bevy_render::{
     render_asset::RenderAssets,
     render_resource::{
@@ -71,6 +72,22 @@ use crate::{
 };
 
 use super::{LightProbeComponent, RenderViewLightProbes};
+
+/// The point that the cubemap of a reflection probe was captured from, in light
+/// probe space.
+///
+/// Parallax correction samples the cubemap in the direction from this point to
+/// the point of the simulated boundaries that a ray reaches. The box of a light
+/// probe says which surfaces the probe lights, and its middle need not be the
+/// place that shows them best: a room can be captured from the height of the eyes,
+/// or from the middle of its free floor.
+///
+/// Place this component on an entity that has a
+/// [`LightProbe`](bevy_light::LightProbe) and an [`EnvironmentMapLight`]. The
+/// cubemap of a reflection probe without it was captured from the position of
+/// the light probe.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct CubemapCapturePoint(pub Vec3);
 
 /// Like [`EnvironmentMapLight`], but contains asset IDs instead of handles.
 ///
@@ -247,7 +264,10 @@ impl LightProbeComponent for EnvironmentMapLight {
     // view.
     type ViewLightProbeInfo = EnvironmentMapViewLightProbeInfo;
 
-    type QueryData = Option<Read<ParallaxCorrection>>;
+    type QueryData = (
+        Option<Read<ParallaxCorrection>>,
+        Option<Read<CubemapCapturePoint>>,
+    );
 
     const USES_SKY_FALLBACK: bool = true;
 
@@ -282,7 +302,7 @@ impl LightProbeComponent for EnvironmentMapLight {
 
     fn flags(
         &self,
-        maybe_parallax_correction: &<Self::QueryData as QueryData>::Item<'_, '_>,
+        (maybe_parallax_correction, _): &<Self::QueryData as QueryData>::Item<'_, '_>,
     ) -> RenderLightProbeFlags {
         let mut flags = RenderLightProbeFlags::empty();
         if self.affects_lightmapped_mesh_diffuse {
@@ -336,20 +356,22 @@ impl LightProbeComponent for EnvironmentMapLight {
         render_view_light_probes
     }
 
-    fn get_world_from_light_matrix(&self, original_transform: &Affine3A) -> Affine3A {
-        // Take the `rotation` field into account.
-        *original_transform * Affine3A::from_quat(self.rotation)
-    }
-
     fn parallax_correction_bounds(
         &self,
-        maybe_parallax_correction: &<Self::QueryData as QueryData>::Item<'_, '_>,
+        (maybe_parallax_correction, _): &<Self::QueryData as QueryData>::Item<'_, '_>,
     ) -> Vec3 {
         match *maybe_parallax_correction {
             Some(&ParallaxCorrection::Custom(bounds)) => bounds,
             Some(&ParallaxCorrection::Auto) => Vec3::splat(0.5),
             Some(&ParallaxCorrection::None) | None => Vec3::ZERO,
         }
+    }
+
+    fn capture_point(
+        &self,
+        (_, maybe_capture_point): &<Self::QueryData as QueryData>::Item<'_, '_>,
+    ) -> Vec3 {
+        maybe_capture_point.map_or(Vec3::ZERO, |capture_point| capture_point.0)
     }
 }
 

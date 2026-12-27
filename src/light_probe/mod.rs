@@ -112,6 +112,17 @@ struct RenderLightProbe {
     /// the diffuse and specular texture arrays.
     texture_index: i32,
 
+    /// The rotation, a quaternion, that takes a direction from world space to
+    /// the space of the cubemap.
+    ///
+    /// Irradiance volumes ignore this field.
+    cubemap_from_world: Vec4,
+
+    /// The world-space position that the cubemap was captured from.
+    ///
+    /// Irradiance volumes ignore this field.
+    capture_position: Vec3,
+
     /// Various flags associated with the light probe: the bit value of
     /// [`RenderLightProbeFlags`].
     flags: u32,
@@ -257,8 +268,14 @@ where
     // Various flags associated with the light probe.
     flags: RenderLightProbeFlags,
 
-    // World-space rotation of the cubemap (for reflection probes).
-    rotation: Quat,
+    // The rotation that takes a direction from world space to the space of the
+    // cubemap (for reflection probes): it undoes the rotation of the probe and
+    // that of the cubemap within the probe.
+    cubemap_from_world: Quat,
+
+    // The world-space position that the cubemap was captured from (for
+    // reflection probes).
+    capture_position: Vec3,
 
     // Smallest mip level of the probe's specular cubemap (0 if none).
     smallest_specular_mip_level: u32,
@@ -331,10 +348,6 @@ where
     /// probe. Currently, the only light probe type that supports this is the
     /// [`EnvironmentMapLight`].
     view_light_probe_info: Option<C::ViewLightProbeInfo>,
-
-    /// Rotation of the reflection probe bound at index 0 when no view
-    /// environment map is attached (used on devices without binding arrays).
-    first_probe_rotation: Quat,
 
     /// Smallest specular mip level of the reflection probe bound at index 0
     /// when no view environment map is attached.
@@ -412,22 +425,21 @@ pub trait LightProbeComponent: Send + Sync + Component + Sized {
         image_assets: &RenderAssets<GpuImage>,
     ) -> RenderViewLightProbes<Self>;
 
-    /// Given the matrix value of the `GlobalTransform` of the light probe,
-    /// returns the matrix that transforms world positions into light probe
-    /// space.
-    ///
-    /// The default implementation simply returns the matrix unchanged, but some
-    /// light probes may want to perform other transforms.
-    fn get_world_from_light_matrix(&self, original_world_from_light: &Affine3A) -> Affine3A {
-        *original_world_from_light
-    }
-
     /// Returns the appropriate parallax correction bounds, as half extents in
     /// light probe space, for this component.
     ///
     /// See the comments in [`bevy_light::ParallaxCorrection::Custom`] for more
     /// details.
     fn parallax_correction_bounds(
+        &self,
+        _query_components: &<Self::QueryData as QueryData>::Item<'_, '_>,
+    ) -> Vec3 {
+        Vec3::ZERO
+    }
+
+    /// Returns the point that this light probe's cubemap was captured from, in
+    /// light probe space.
+    fn capture_point(
         &self,
         _query_components: &<Self::QueryData as QueryData>::Item<'_, '_>,
     ) -> Vec3 {
@@ -637,10 +649,7 @@ fn upload_light_probes(
             },
             view_rotation: match maybe_view_light_probe_info {
                 Some(view_light_probe_info) => view_light_probe_info.rotation.inverse().into(),
-                None => render_view_environment_maps
-                    .map(|maps| maps.first_probe_rotation.inverse())
-                    .unwrap_or(Quat::IDENTITY)
-                    .into(),
+                None => Quat::IDENTITY.into(),
             },
             fallback_sky_irradiance,
             fallback_horizon_radiance,
@@ -712,8 +721,7 @@ where
         ),
         image_assets: &RenderAssets<GpuImage>,
     ) -> Option<LightProbeInfo<C>> {
-        let world_from_light =
-            environment_map.get_world_from_light_matrix(&light_probe_transform.affine());
+        let world_from_light = light_probe_transform.affine();
         let light_from_world_transposed = Mat4::from(world_from_light.inverse()).transpose();
         let bounding_sphere_radius = (world_from_light.matrix3 * Vec3::ONE).length();
         environment_map.id(image_assets).map(|id| LightProbeInfo {
@@ -731,7 +739,10 @@ where
             asset_id: id,
             intensity: environment_map.intensity(),
             flags: environment_map.flags(&query_components),
-            rotation: environment_map.rotation(),
+            cubemap_from_world: (light_probe_transform.rotation() * environment_map.rotation())
+                .inverse(),
+            capture_position: world_from_light
+                .transform_point3(environment_map.capture_point(&query_components)),
             smallest_specular_mip_level: environment_map.smallest_specular_mip_level(image_assets),
         })
     }
@@ -758,7 +769,6 @@ where
             main_entity_to_render_light_probe_index: MainEntityHashMap::default(),
             render_light_probes: vec![],
             view_light_probe_info: None,
-            first_probe_rotation: Quat::IDENTITY,
             first_probe_smallest_specular_mip_level: 0,
         }
     }
@@ -806,7 +816,6 @@ where
             let was_empty = self.binding_index_to_textures.is_empty();
             let cubemap_index = self.get_or_insert_cubemap(&light_probe.asset_id);
             if was_empty && cubemap_index == 0 && self.view_light_probe_info.is_none() {
-                self.first_probe_rotation = light_probe.rotation;
                 self.first_probe_smallest_specular_mip_level =
                     light_probe.smallest_specular_mip_level;
             }
@@ -825,6 +834,8 @@ where
                 world_position: light_probe.world_from_light.translation.into(),
                 bounding_sphere_radius: light_probe.bounding_sphere_radius,
                 texture_index: cubemap_index as i32,
+                cubemap_from_world: light_probe.cubemap_from_world.into(),
+                capture_position: light_probe.capture_position,
                 intensity: light_probe.intensity,
                 flags: light_probe.flags.bits() as u32,
             });
@@ -846,7 +857,8 @@ where
             bounding_sphere_radius: self.bounding_sphere_radius,
             intensity: self.intensity,
             flags: self.flags,
-            rotation: self.rotation,
+            cubemap_from_world: self.cubemap_from_world,
+            capture_position: self.capture_position,
             smallest_specular_mip_level: self.smallest_specular_mip_level,
             asset_id: self.asset_id.clone(),
         }
@@ -892,8 +904,9 @@ pub(crate) fn add_cubemap_texture_view<'a>(
 /// 3. If binding arrays are supported on the hardware, but they can only be
 ///    accessed by uniform indices, that's not good enough, and we bail out.
 ///
-/// If binding arrays aren't usable, we disable reflection probes and limit the
-/// number of irradiance volumes in the scene to 1.
+/// If binding arrays aren't usable, we bind one environment map to each view, its
+/// own or that of its first reflection probe, and the voxels of one irradiance
+/// volume, the view's first.
 pub fn binding_arrays_are_usable(
     render_device: &RenderDevice,
     render_adapter: &RenderAdapter,
