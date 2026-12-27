@@ -41,6 +41,15 @@ use bevy_render::{
 use bevy_utils::default;
 use tracing::warn;
 
+/// The format of the history, whatever the format of the view: half floats.
+///
+/// Its alpha holds the confidence of each pixel. A still pixel blends
+/// `MIN_HISTORY_BLEND_RATE` of each frame (`taa.wesl`) once its confidence is past the
+/// inverse of that rate: 8 bits cut the confidence at 1, which keeps the blend rate at
+/// 1/11. At `MIN_HISTORY_BLEND_RATE`, 8 bits would also round away the step of a color
+/// toward the frame: in sRGB, a color up to 65 levels brighter than the frame stays.
+const TAA_HISTORY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+
 /// Plugin for temporal anti-aliasing.
 ///
 /// See [`TemporalAntiAliasing`] for more details.
@@ -322,7 +331,13 @@ impl Specializer<RenderPipeline> for TaaPipelineSpecializer {
         };
 
         fragment.set_target(0, color_target_state.clone());
-        fragment.set_target(1, color_target_state);
+        fragment.set_target(
+            1,
+            ColorTargetState {
+                format: TAA_HISTORY_FORMAT,
+                ..color_target_state
+            },
+        );
 
         Ok(key)
     }
@@ -394,9 +409,9 @@ fn prepare_taa_history_textures(
     mut texture_cache: ResMut<TextureCache>,
     render_device: Res<RenderDevice>,
     frame_count: Res<FrameCount>,
-    cameras: Query<(Entity, &ExtractedView, &ExtractedCamera), With<TemporalAntiAliasing>>,
+    cameras: Query<(Entity, &ExtractedCamera), With<TemporalAntiAliasing>>,
 ) {
-    for (entity, view, camera) in &cameras {
+    for (entity, camera) in &cameras {
         if let Some(physical_target_size) = camera.physical_target_size {
             let mut texture_descriptor = TextureDescriptor {
                 label: None,
@@ -404,7 +419,7 @@ fn prepare_taa_history_textures(
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
-                format: view.target_format,
+                format: TAA_HISTORY_FORMAT,
                 usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
