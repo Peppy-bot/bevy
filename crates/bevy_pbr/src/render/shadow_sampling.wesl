@@ -272,8 +272,8 @@ fn sample_shadow_map(
 }
 
 /// Samples an orthographic directional shadow cascade with physically-scaled
-/// PCSS. `light_size` is the penumbra slope (penumbra radius in metres per
-/// metre of blocker-to-receiver distance along the light ray). The blocker
+/// PCSS. `light_size` is the penumbra slope (penumbra radius in meters per
+/// meter of blocker-to-receiver distance along the light ray). The blocker
 /// search radius matches the maximum penumbra radius (`1.5 * light_size`,
 /// capped to keep the 8-tap spiral noise-free under TAA) so penumbras never
 /// clip at the search boundary, and each tap compares against the receiver's

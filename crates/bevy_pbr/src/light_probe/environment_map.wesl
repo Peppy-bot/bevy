@@ -9,7 +9,7 @@ import package::render::clustered_forward::ClusterableObjectIndexRanges;
 import bevy_render::maths::quat_rotate;
 @if(IRRADIANCE_VOLUME) import package::light_probe::irradiance_volume::irradiance_volume_light_for_reflection;
 
-/// A distance along a ray, in metres, past every boundary of a light probe. It
+/// A distance along a ray, in meters, past every boundary of a light probe. It
 /// isn't the largest `f32`: a browser refuses a shader whose decimal literal of
 /// that value is a little above it.
 const BEYOND_ANY_BOUNDARY: f32 = 1.0e30;
@@ -643,7 +643,7 @@ fn reflection_probe_weight(
 const MIN_CHANNEL_SHARE: f32 = 0.05;
 
 /// The scale, per channel, that brings the environment maps' reflection on
-/// the fragment at `world_position` to the level and the colour of the baked
+/// the fragment at `world_position` to the level and the color of the baked
 /// light that reaches it.
 ///
 /// `baked_irradiance` is the light that a lightmap or an irradiance volume
@@ -658,8 +658,8 @@ const MIN_CHANNEL_SHARE: f32 = 0.05;
 /// `MIN_CHANNEL_SHARE` of that light's luminance where the channel is
 /// darker. The scaled reflection is the baked light times the maps'
 /// reflection over the maps' diffuse light along one direction: it keeps
-/// the detail of the maps at the level and in the colour of the baked
-/// light, and a rough surface reflects about its baked light. The colour of
+/// the detail of the maps at the level and in the color of the baked
+/// light, and a rough surface reflects about its baked light. The color of
 /// a map, a photograph of another room or the sky that gives a room its
 /// reflections where no probe holds the fragment, does not show. Along `N`
 /// in the place of that direction, a glossy surface seen at a grazing angle
