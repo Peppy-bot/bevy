@@ -51,7 +51,7 @@ use bevy_ecs::{
 use bevy_extract::extract_instances::ExtractInstance;
 use bevy_image::Image;
 use bevy_light::{EnvironmentMapLight, ParallaxCorrection};
-use bevy_math::{Affine3A, Quat, Vec3};
+use bevy_math::{Quat, Vec3};
 use bevy_render::{
     render_asset::RenderAssets,
     render_resource::{
@@ -334,11 +334,6 @@ impl LightProbeComponent for EnvironmentMapLight {
         };
 
         render_view_light_probes
-    }
-
-    fn get_world_from_light_matrix(&self, original_transform: &Affine3A) -> Affine3A {
-        // Take the `rotation` field into account.
-        *original_transform * Affine3A::from_quat(self.rotation)
     }
 
     fn parallax_correction_bounds(
