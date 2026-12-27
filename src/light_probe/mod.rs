@@ -783,6 +783,13 @@ where
         self.render_light_probes.len()
     }
 
+    /// The center and the radius of the bounding sphere of each light probe.
+    pub(crate) fn bounding_spheres(&self) -> impl Iterator<Item = (Vec3, f32)> {
+        self.render_light_probes
+            .iter()
+            .map(|probe| (probe.world_position, probe.bounding_sphere_radius))
+    }
+
     /// Adds a cubemap to the list of bindings, if it wasn't there already, and
     /// returns its index within that list.
     pub(crate) fn get_or_insert_cubemap(&mut self, cubemap_id: &C::AssetId) -> u32 {
