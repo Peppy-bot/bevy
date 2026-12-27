@@ -23,6 +23,12 @@ struct LightProbeQueryResult {
     /// The boundaries of the simulated space used for parallax correction,
     /// specified as *half* extents in light probe space.
     parallax_correction_bounds: vec3<f32>,
+    /// The position of the light probe in world space. Parallax correction
+    /// takes it for the point that the cubemap was captured from.
+    world_position: vec3<f32>,
+    /// The rotation, a quaternion, that takes a direction from world space to
+    /// the space of the cubemap.
+    cubemap_from_world: vec4<f32>,
     /// The weight of this light probe, determined by the position of the
     /// fragment within the falloff range. The sum of the weights of all light
     /// probes affecting a fragment need not be 1.
@@ -144,6 +150,8 @@ fn light_probe_iterator_next(iterator: ptr<function, LightProbeIterator>) -> Lig
         result.intensity = light_probe.intensity;
         result.light_from_world = light_from_world;
         result.parallax_correction_bounds = light_probe.parallax_correction_bounds;
+        result.world_position = light_probe.world_position;
+        result.cubemap_from_world = light_probe.cubemap_from_world;
         result.flags = light_probe.flags;
         result.weight = weight;
         return result;
@@ -244,6 +252,8 @@ fn light_probe_iterator_next(iterator: ptr<function, LightProbeIterator>) -> Lig
         result.intensity = light_probe.intensity;
         result.light_from_world = light_from_world;
         result.parallax_correction_bounds = light_probe.parallax_correction_bounds;
+        result.world_position = light_probe.world_position;
+        result.cubemap_from_world = light_probe.cubemap_from_world;
         result.flags = light_probe.flags;
         result.weight = weight;
         return result;

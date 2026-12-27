@@ -162,6 +162,9 @@ struct LightProbe {
     intensity: f32,
     world_position: vec3<f32>,
     cubemap_index: i32,
+    /// The rotation, a quaternion, that takes a direction from world space to
+    /// the space of the cubemap.
+    cubemap_from_world: vec4<f32>,
     /// Various flags that apply to this light probe.
     flags: u32,
 };
