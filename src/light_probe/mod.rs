@@ -882,8 +882,9 @@ pub(crate) fn add_cubemap_texture_view<'a>(
 /// 3. If binding arrays are supported on the hardware, but they can only be
 ///    accessed by uniform indices, that's not good enough, and we bail out.
 ///
-/// If binding arrays aren't usable, we disable reflection probes and limit the
-/// number of irradiance volumes in the scene to 1.
+/// If binding arrays aren't usable, we bind one environment map to each view, its
+/// own or that of its first reflection probe, and limit the number of irradiance
+/// volumes in the scene to 1.
 pub fn binding_arrays_are_usable(
     render_device: &RenderDevice,
     render_adapter: &RenderAdapter,

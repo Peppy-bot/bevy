@@ -30,10 +30,11 @@
 //! The Khronos Group has [several pre-filtered environment maps] available for
 //! you to use.
 //!
-//! Currently, reflection probes (i.e. environment maps attached to light
-//! probes) use binding arrays (also known as bindless textures) and
-//! consequently aren't supported on WebGL2 or WebGPU. Environment
-//! maps attached to views are, however, supported on all platforms.
+//! Several reflection probes (i.e. environment maps attached to light probes)
+//! in one view need binding arrays (also known as bindless textures). Without
+//! them, as on WebGL2 and WebGPU, a view binds one environment map: its own or,
+//! when it has none, that of the first reflection probe, which is then sampled
+//! without parallax correction.
 //!
 //! [split-sum approximation]: https://cdn2.unrealengine.com/Resources/files/2013SiggraphPresentationsNotes-26915738.pdf
 //!
