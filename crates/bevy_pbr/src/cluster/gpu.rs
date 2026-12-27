@@ -47,9 +47,6 @@
 //!
 //! [Hillis-Steele scan]: https://en.wikipedia.org/wiki/Prefix_sum#Algorithm_1:_Shorter_span,_more_parallel
 
-use alloc::sync::Arc;
-use std::sync::Mutex;
-
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Handle};
 use bevy_camera::Camera;
@@ -62,36 +59,36 @@ use bevy_ecs::{
     query::With,
     resource::Resource,
     schedule::IntoScheduleConfigs as _,
-    system::{Commands, Query, Res, ResMut},
+    system::{Commands, Local, Query, Res, ResMut},
     world::{FromWorld, World},
 };
 use bevy_light::{
-    cluster::{Clusters, GlobalClusterGpuSettings, GlobalClusterSettings},
+    cluster::{
+        ClusterConfig, ClusterFarZMode, Clusters, GlobalClusterGpuSettings, GlobalClusterSettings,
+    },
     EnvironmentMapLight, IrradianceVolume,
 };
 use bevy_material::descriptor::{
     BindGroupLayoutDescriptor, CachedComputePipelineId, CachedRenderPipelineId,
     ComputePipelineDescriptor, FragmentState, RenderPipelineDescriptor, VertexState,
 };
-use bevy_math::{vec2, Vec2};
+use bevy_math::{vec2, UVec3, Vec2};
 use bevy_mesh::{VertexBufferLayout, VertexFormat};
 use bevy_render::{
     diagnostic::RecordDiagnostics as _,
     extract_resource::{ExtractResource, ExtractResourcePlugin},
     render_resource::{
-        binding_types,
-        encase::internal::{CreateFrom as _, Reader},
-        BindGroup, BindGroupEntry, BindGroupLayoutEntries, Buffer, BufferBindingType,
-        BufferDescriptor, BufferInitDescriptor, BufferUsages, ColorTargetState, ColorWrites,
+        binding_types, BindGroup, BindGroupEntry, BindGroupLayoutEntries, Buffer,
+        BufferBindingType, BufferInitDescriptor, BufferUsages, ColorTargetState, ColorWrites,
         CommandEncoder, ComputePassDescriptor, ComputePipeline, Extent3d, IndexFormat, LoadOp,
-        MapMode, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
-        RenderPipeline, ShaderStages, ShaderType, SpecializedComputePipeline,
-        SpecializedComputePipelines, SpecializedRenderPipeline, SpecializedRenderPipelines,
-        StorageBuffer, StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-        UninitBufferVec, VertexAttribute, VertexStepMode,
+        Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
+        ShaderStages, ShaderType, SpecializedComputePipeline, SpecializedComputePipelines,
+        SpecializedRenderPipeline, SpecializedRenderPipelines, StorageBuffer, StoreOp,
+        TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, UninitBufferVec,
+        VertexAttribute, VertexStepMode,
     },
     renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
-    sync_world::{MainEntity, MainEntityHashMap, MainEntityHashSet, RenderEntity},
+    sync_world::RenderEntity,
     texture::{CachedTexture, TextureCache},
     view::{ExtractedView, ViewUniform, ViewUniformOffset, ViewUniforms},
     GpuResourceAppExt, MainWorld, Render, RenderApp, RenderSystems,
@@ -99,7 +96,7 @@ use bevy_render::{
 use bevy_shader::{Shader, ShaderDefVal};
 use bevy_utils::default;
 use bytemuck::{Pod, Zeroable};
-use tracing::{error, trace, warn};
+use tracing::{error, trace};
 
 use crate::{
     cluster::{
@@ -108,8 +105,8 @@ use crate::{
     },
     decal::clustered::{DecalsBuffer, RenderClusteredDecal, RenderClusteredDecals},
     gpu_clustering_is_enabled, ExtractedClusterConfig, GlobalClusterableObjectMeta,
-    GpuClusteredLight, GpuLights, LightMeta, LightProbesBuffer, LightProbesUniform,
-    RenderViewLightProbes, ViewClusterBindings, ViewLightProbesUniformOffset,
+    GpuClusteredLight, GpuClusteredLights, GpuLights, LightMeta, LightProbesBuffer,
+    LightProbesUniform, RenderViewLightProbes, ViewClusterBindings, ViewLightProbesUniformOffset,
     ViewLightsUniformOffset,
 };
 
@@ -149,7 +146,6 @@ impl Plugin for GpuClusteringPlugin {
             .init_gpu_resource::<SpecializedRenderPipelines<ClusteringRasterPipeline>>()
             .init_gpu_resource::<SpecializedComputePipelines<ClusteringZSlicingPipeline>>()
             .init_gpu_resource::<SpecializedComputePipelines<ClusteringAllocationPipeline>>()
-            .init_gpu_resource::<RenderViewClusteringReadbackData>()
             .init_gpu_resource::<GpuClusteringMeshBuffers>()
             .init_gpu_resource::<ClusteringRasterPipeline>()
             .init_gpu_resource::<ClusteringZSlicingPipeline>()
@@ -239,24 +235,6 @@ pub struct ClusterMetadata {
     irradiance_volume_count: u32,
     /// The total number of clustered decals, set by the CPU.
     decal_count: u32,
-
-    /// The current maximum size of the Z-slice list.
-    z_slice_list_capacity: u32,
-
-    /// The current size of the clustered object index list.
-    ///
-    /// This is set to 0 by the CPU, and the GPU updates it with the computed
-    /// value.
-    index_list_capacity: u32,
-
-    /// The farthest depth that any clustered object AABB has extended to this
-    /// frame.
-    ///
-    /// This is set to 0 by the CPU, and the GPU updates it with the computed
-    /// value.
-    ///
-    /// This is a float encoded by `f32_bits_to_sortable_u32`. Decode with `sortable_u32_to_f32_bits`.
-    farthest_z: u32,
 }
 
 /// Indirect draw parameters for the raster dispatch phase, built partially by
@@ -308,7 +286,7 @@ impl ViewGpuClusteringBuffers {
     /// `cluster_count` clusters, with room for `z_slice_count` Z slices.
     pub(crate) fn new(cluster_count: usize, z_slice_count: usize) -> ViewGpuClusteringBuffers {
         let mut cluster_metadata_buffer = StorageBuffer::from(ClusterMetadata::default());
-        cluster_metadata_buffer.add_usages(BufferUsages::COPY_SRC | BufferUsages::INDIRECT);
+        cluster_metadata_buffer.add_usages(BufferUsages::INDIRECT);
         cluster_metadata_buffer.set_label(Some("clustering Z slicing metadata buffer"));
 
         let mut z_slices_buffer =
@@ -326,139 +304,60 @@ impl ViewGpuClusteringBuffers {
         }
     }
 
-    /// Whether these buffers have room for exactly `cluster_count` clusters
-    /// and `z_slice_count` Z slices.
-    fn is_sized_for(&self, cluster_count: usize, z_slice_count: usize) -> bool {
+    /// Whether these are the buffers of exactly `cluster_count` clusters, with
+    /// room for `z_slice_count` Z slices.
+    fn has_room_for(&self, cluster_count: usize, z_slice_count: usize) -> bool {
         self.scratchpad_offsets_and_counts_buffer.len() == cluster_count
-            && self.z_slices_buffer.len() == z_slice_count
+            && self.z_slices_buffer.len() >= z_slice_count
     }
 }
 
-/// Stores data associated with reading back clustering statistics from GPU to
-/// CPU for all views.
-#[derive(Resource, Default)]
-pub(crate) struct RenderViewClusteringReadbackData {
-    /// The data for each view.
-    ///
-    /// This is locked behind a mutex so that the buffer readback callbacks,
-    /// which execute concurrently, can access it alongside the render world.
-    views: MainEntityHashMap<Arc<Mutex<ViewClusteringReadbackData>>>,
-}
-
-/// Data associated with reading back clustering statistics for a single view.
-struct ViewClusteringReadbackData {
-    /// The current capacity of the Z slice list.
-    ///
-    /// This starts out at the default size as specified by the allocation and
-    /// can grow based on the results of GPU readback.
-    z_slice_list_capacity: usize,
-    /// The current capacity of the clustered object index list.
-    ///
-    /// This starts out at the default size as specified by the allocation and
-    /// can grow based on the results of GPU readback.
-    max_index_list_capacity: usize,
-    /// Buffers corresponding to GPU readback operations that are finished.
-    ///
-    /// These buffers are ready for reuse.
-    metadata_staging_free_buffers: Vec<Buffer>,
-    /// Statistics about GPU clustering that the GPU calculated last frame.
-    last_frame_statistics: Option<ViewClusteringLastFrameStatistics>,
-}
-
-/// Statistics about GPU clustering that the GPU calculated last frame.
-struct ViewClusteringLastFrameStatistics {
-    /// The actual used size of the index list.
-    ///
-    /// If this is greater than the capacity of the index list, the CPU will
-    /// resize the index list buffer.
-    index_list_size: u32,
-    /// The maximum depth of all axis-aligned bounding boxes corresponding to
-    /// clusterable objects in view.
-    farthest_z: f32,
-}
-
-impl ViewClusteringReadbackData {
-    /// Creates a new [`ViewClusteringReadbackData`] for a view.
-    ///
-    /// The [`Self::z_slice_list_capacity`] and
-    /// [`Self::max_index_list_capacity`] are calculated based on the initial
-    /// capacities that the application set in the [`GlobalClusterGpuSettings`].
-    fn new(settings: &GlobalClusterGpuSettings) -> ViewClusteringReadbackData {
-        ViewClusteringReadbackData {
-            z_slice_list_capacity: settings.initial_z_slice_list_capacity,
-            max_index_list_capacity: settings.initial_index_list_capacity,
-            metadata_staging_free_buffers: vec![],
-            last_frame_statistics: None,
-        }
-    }
-
-    fn get_or_create_staging_buffer(&mut self, render_device: &RenderDevice) -> Buffer {
-        self.metadata_staging_free_buffers.pop().unwrap_or_else(|| {
-            render_device.create_buffer(&BufferDescriptor {
-                label: Some("clustering metadata staging buffer"),
-                size: ClusterMetadata::min_size().into(),
-                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            })
-        })
-    }
-
-    /// Updates this [`ViewClusteringReadbackData`] with new information from
-    /// the given metadata read back from the GPU.
-    fn update_from_metadata(&mut self, gpu_clustering_metadata: &ClusterMetadata) {
-        // Schedule a resize of the Z slice list if the GPU overflowed.
-        if self.z_slice_list_capacity
-            < gpu_clustering_metadata.indirect_draw_params.instance_count as usize
-        {
-            let new_capacity = gpu_clustering_metadata
-                .indirect_draw_params
-                .instance_count
-                .next_power_of_two();
-            warn!(
-                "Resizing the view clustering Z slice list from a capacity of {0} elements to \
-                a capacity of {1} elements. The scene lighting may have been corrupted for a \
-                few frames. To avoid this, set the `gpu_clustering.z_slice_list_capacity` field \
-                on the `GlobalClusterSettings` resource to at least {1}.",
-                self.z_slice_list_capacity, new_capacity
-            );
-            self.z_slice_list_capacity = new_capacity as usize;
-        }
-
-        // Schedule a resize of the index slice list if the GPU overflowed.
-        if self.max_index_list_capacity < gpu_clustering_metadata.index_list_capacity as usize {
-            let new_capacity = gpu_clustering_metadata
-                .index_list_capacity
-                .next_power_of_two();
-            warn!(
-                "Resizing the view clustering index list from a capacity of {0} elements to a \
-                capacity of {1} elements. The scene lighting may have been corrupted for a \
-                few frames. To avoid this, set the `gpu_clustering.index_list_capacity` field on \
-                the `GlobalClusterSettings` resource to at least {1}.",
-                self.max_index_list_capacity, new_capacity
-            );
-            self.max_index_list_capacity = new_capacity as usize;
-        }
-
-        // Record the statistics we just received.
-        self.last_frame_statistics = Some(ViewClusteringLastFrameStatistics {
-            index_list_size: gpu_clustering_metadata.index_list_capacity,
-            farthest_z: f32::from_bits(sortable_u32_to_f32_bits(
-                gpu_clustering_metadata.farthest_z,
-            )),
-        });
-    }
-}
-
-/// Decodes a `u32` produced by `f32_bits_to_sortable_u32` (in
-/// `cluster_z_slice.wesl`) back into `f32` bits.
+/// How deep in the view the farthest of the objects ends that
+/// [`cluster_on_gpu`] assigns to the clusters of `view` in this frame, or
+/// negative infinity when it assigns none.
 ///
-/// The encode flips the sign bit for positive floats and all bits for
-/// negative floats, so the decode must inspect the *encoded* sign bit
-/// (which is inverted relative to the original) and apply the
-/// complementary mask.
-fn sortable_u32_to_f32_bits(bits: u32) -> u32 {
-    let mask = (!((bits as i32) >> 31)) as u32 | 0x80000000;
-    bits ^ mask
+/// The clusters of the frame end there, so no object lies beyond the last of
+/// them. The spheres are those that `cluster_z_slice.wesl` slices. The CPU
+/// computes it, since what the GPU tells of its clusters is of an earlier frame,
+/// or of none for a view that drew nothing yet: they would miss what lies beyond.
+pub(crate) fn farthest_clustered_z(
+    view: &ExtractedView,
+    lights: &GpuClusteredLights,
+    reflection_probes: Option<&RenderViewLightProbes<EnvironmentMapLight>>,
+    irradiance_volumes: Option<&RenderViewLightProbes<IrradianceVolume>>,
+    decals: Option<&RenderClusteredDecals>,
+) -> f32 {
+    let world_from_view = view.world_from_view.to_matrix();
+    let view_from_world_row_2 = world_from_view.inverse().row(2);
+    let view_from_world_scale_z = world_from_view.z_axis.truncate().length_recip();
+
+    let reflection_probes = reflection_probes.map(RenderViewLightProbes::bounding_spheres);
+    let irradiance_volumes = irradiance_volumes.map(RenderViewLightProbes::bounding_spheres);
+    let decals = decals.map(RenderClusteredDecals::bounding_spheres);
+    lights
+        .bounding_spheres()
+        .chain(reflection_probes.into_iter().flatten())
+        .chain(irradiance_volumes.into_iter().flatten())
+        .chain(decals.into_iter().flatten())
+        .map(|(center, radius)| {
+            radius * view_from_world_scale_z - view_from_world_row_2.dot(center.extend(1.0))
+        })
+        .fold(f32::NEG_INFINITY, f32::max)
+}
+
+/// Where the clusters of a view end that start at `near` and hold objects up to
+/// `far`: beyond `near`, which is above 0 for a perspective view of several Z
+/// slices, since `calculate_cluster_factors` divides by the distance of the two
+/// planes. An infinite factor turns every bound of a cluster into a NaN, and a
+/// device may then assign no object to it.
+pub(crate) fn cluster_far_z(near: f32, far: f32, is_orthographic: bool) -> f32 {
+    if far > near {
+        far
+    } else if is_orthographic {
+        near + 1.0
+    } else {
+        near * 2.0
+    }
 }
 
 /// Global data relating to the `cluster_raster.wesl` shader.
@@ -712,9 +611,6 @@ impl FromWorld for ClusteringAllocationPipeline {
                     // @group(0) @binding(1) var<uniform> lights: Lights;
                     binding_types::uniform_buffer::<GpuLights>(true),
                     // @group(0) @binding(2) var<storage, read_write>
-                    // clustering_metadata: ClusterMetadata;
-                    binding_types::storage_buffer::<ClusterMetadata>(false),
-                    // @group(0) @binding(3) var<storage, read_write>
                     // scratchpad_offsets_and_counts: ClusterOffsetsAndCounts;
                     binding_types::storage_buffer::<GpuClusterOffsetsAndCountsStorage>(false),
                 ),
@@ -814,7 +710,6 @@ pub struct ViewGpuClusteringPipelineIds {
 /// view.
 fn cluster_on_gpu(
     view_query: ViewQuery<(
-        &MainEntity,
         Option<&ViewClusterBindings>,
         Option<&ViewGpuClusteringBuffers>,
         Option<&ViewGpuClusteringPipelineIds>,
@@ -827,11 +722,9 @@ fn cluster_on_gpu(
     )>,
     pipeline_cache: Res<PipelineCache>,
     clustering_mesh_buffers: Res<GpuClusteringMeshBuffers>,
-    render_view_clustering_readback_data: Res<RenderViewClusteringReadbackData>,
     mut render_context: RenderContext,
 ) {
     let (
-        view_main_entity,
         Some(view_clusters_bindings),
         Some(view_gpu_clustering_buffers),
         Some(view_gpu_clustering_pipeline_ids),
@@ -844,13 +737,6 @@ fn cluster_on_gpu(
     ) = view_query.into_inner()
     else {
         trace!("Failed to match view query; not clustering");
-        return;
-    };
-
-    let Some(view_clustering_readback_data) = render_view_clustering_readback_data
-        .views
-        .get(view_main_entity)
-    else {
         return;
     };
 
@@ -883,15 +769,6 @@ fn cluster_on_gpu(
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(render_context.command_encoder(), "clustering");
-
-    // Fetch a staging buffer for us to perform readback with.
-    let Ok(staging_buffer) = view_clustering_readback_data
-        .lock()
-        .map(|mut data| data.get_or_create_staging_buffer(render_context.render_device()))
-    else {
-        error!("Failed to fetch staging buffer; not clustering.");
-        return;
-    };
 
     let command_encoder = render_context.command_encoder();
     command_encoder.push_debug_group("clustering");
@@ -961,18 +838,6 @@ fn cluster_on_gpu(
         extracted_cluster_config,
         &clustering_mesh_buffers,
         true,
-    );
-
-    // Schedule a readback of the readback data.
-    schedule_readback_staging(
-        command_encoder,
-        view_gpu_clustering_buffers,
-        &staging_buffer,
-    );
-    schedule_readback_buffer_map(
-        command_encoder,
-        view_clustering_readback_data.clone(),
-        &staging_buffer,
     );
 
     command_encoder.pop_debug_group();
@@ -1130,76 +995,6 @@ fn cluster_on_gpu(
                 .div_ceil(ALLOCATION_WORKGROUP_SIZE)
         };
         compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
-    }
-
-    /// Schedules the staging part of readback of the data from GPU.
-    fn schedule_readback_staging(
-        command_encoder: &mut CommandEncoder,
-        view_gpu_clustering_buffers: &ViewGpuClusteringBuffers,
-        staging_buffer: &Buffer,
-    ) {
-        match view_gpu_clustering_buffers.cluster_metadata_buffer.buffer() {
-            None => {
-                // This should never happen. It shouldn't have been possible to
-                // create the necessary bind groups without this buffer's being
-                // present.
-                error!("No clustering Z slicing metadata buffer found");
-            }
-            Some(metadata_buffer) => {
-                // Copy the metadata buffer to the staging buffer so we can read
-                // it back.
-                command_encoder.copy_buffer_to_buffer(
-                    metadata_buffer,
-                    0,
-                    staging_buffer,
-                    0,
-                    Some(u64::from(ClusterMetadata::min_size())),
-                );
-            }
-        }
-    }
-
-    /// Schedules the buffer map operation part of the readback of the data from
-    /// GPU.
-    fn schedule_readback_buffer_map(
-        command_encoder: &mut CommandEncoder,
-        view_clustering_readback_data: Arc<Mutex<ViewClusteringReadbackData>>,
-        staging_buffer: &Buffer,
-    ) {
-        let captured_staging_buffer = staging_buffer.clone();
-        command_encoder.map_buffer_on_submit(staging_buffer, MapMode::Read, .., move |result| {
-            if result.is_err() {
-                return;
-            };
-
-            let mut view_clustering_readback_data = view_clustering_readback_data.lock().unwrap();
-
-            {
-                // Use `encase` to populate a `ClusterMetadata`.
-                let buffer_view = captured_staging_buffer
-                    .slice(..)
-                    .get_mapped_range()
-                    .unwrap();
-                let Ok(mut buffer_reader) =
-                    Reader::new::<ClusterMetadata>(buffer_view[..].to_vec(), 0)
-                else {
-                    return;
-                };
-                let gpu_clustering_metadata = ClusterMetadata::create_from(&mut buffer_reader);
-
-                // Update readback data.
-                view_clustering_readback_data.update_from_metadata(&gpu_clustering_metadata);
-            }
-
-            // `wgpu` will error if we didn't drop the buffer view at this
-            // point, which is why we use a separate block above.
-            captured_staging_buffer.unmap();
-
-            // Recycle the staging buffer.
-            view_clustering_readback_data
-                .metadata_staging_free_buffers
-                .push(captured_staging_buffer);
-        });
     }
 }
 
@@ -1395,15 +1190,9 @@ fn prepare_clustering_bind_groups(
                 resource: lights_binding.clone(),
             },
             // @group(0) @binding(2) var<storage, read_write>
-            // clustering_metadata: ClusterMetadata;
-            BindGroupEntry {
-                binding: 2,
-                resource: cluster_metadata_buffer.as_entire_binding(),
-            },
-            // @group(0) @binding(3) var<storage, read_write>
             // scratchpad_offsets_and_counts: ClusterOffsetsAndCounts;
             BindGroupEntry {
-                binding: 3,
+                binding: 2,
                 resource: scratchpad_offsets_and_counts_buffer.as_entire_binding(),
             },
         ];
@@ -1572,19 +1361,16 @@ fn upload_view_gpu_clustering_buffers(
     }
 }
 
-/// Extracts information needed for GPU clustering from each view in the render
-/// world, and synchronizes statistics back from the render world to the main
-/// world if needed.
+/// Extracts information needed for GPU clustering from each view in the main
+/// world.
 pub fn extract_clusters_for_gpu_clustering(
     mut commands: Commands,
     mut main_world: ResMut<MainWorld>,
-    render_view_clustering_index_list_sizes: Res<RenderViewClusteringReadbackData>,
 ) {
-    let mut views = main_world.query::<(Entity, RenderEntity, &mut Clusters, &Camera)>();
+    let mut views =
+        main_world.query::<(RenderEntity, &Clusters, &Camera, Option<&ClusterConfig>)>();
 
-    for (main_view_entity, render_view_entity, mut clusters, camera) in
-        views.iter_mut(&mut main_world)
-    {
+    for (render_view_entity, clusters, camera, maybe_config) in views.iter(&main_world) {
         let mut entity_commands = commands
             .get_entity(render_view_entity)
             .expect("Clusters entity wasn't synced.");
@@ -1593,35 +1379,61 @@ pub fn extract_clusters_for_gpu_clustering(
             continue;
         }
 
-        entity_commands.insert(ExtractedClusterConfig::from(&*clusters));
-
-        // Read back statistics from the render world to the main world if we
-        // have some.
-        // The clustering systems in the main world will pick them up and adjust
-        // cluster settings if necessary.
-        if let Some(view_clustering_buffer_size_data) = render_view_clustering_index_list_sizes
-            .views
-            .get(&MainEntity::from(main_view_entity))
-        {
-            let view_clustering_buffer_size_data = view_clustering_buffer_size_data.lock().unwrap();
-            if let Some(last_frame_statistics) =
-                &view_clustering_buffer_size_data.last_frame_statistics
-            {
-                clusters.last_frame_farthest_z = Some(last_frame_statistics.farthest_z);
-                clusters.last_frame_total_cluster_index_count =
-                    Some(last_frame_statistics.index_list_size as usize);
-            }
-        }
+        let is_orthographic = camera.clip_from_view().w_axis.w == 1.0;
+        entity_commands.insert(ExtractedClusterConfig {
+            near: clusters.near,
+            far: has_constant_far_z(maybe_config)
+                .then(|| cluster_far_z(clusters.near, clusters.far, is_orthographic)),
+            dimensions: clusters.dimensions,
+        });
     }
 
     let global_cluster_settings = main_world.resource::<GlobalClusterSettings>();
     commands.insert_resource(global_cluster_settings.clone());
 }
 
+/// Whether the application sets where the clusters of a view end.
+fn has_constant_far_z(config: Option<&ClusterConfig>) -> bool {
+    match config {
+        Some(ClusterConfig::XYZ { z_config, .. } | ClusterConfig::FixedZ { z_config, .. }) => {
+            matches!(z_config.far_z_mode, ClusterFarZMode::Constant(_))
+        }
+        Some(ClusterConfig::None | ClusterConfig::Single) | None => false,
+    }
+}
+
+/// The numbers of Z slices and of indices that the lists of a view of
+/// `dimensions` clusters need room for.
+///
+/// They are at least those of `object_count` objects that each reach every
+/// cluster: past the end of a list, `cluster_z_slice.wesl` and
+/// `cluster_raster.wesl` leave an object out of the clusters. How much of the
+/// lists a frame fills, the GPU knows only once the frame is drawn. They are
+/// powers of two, for the buffers to grow seldom while objects come one by one.
+/// `max_index_count` is the most that the device binds.
+fn list_capacities(
+    settings: &GlobalClusterGpuSettings,
+    object_count: usize,
+    dimensions: UVec3,
+    max_index_count: usize,
+) -> (usize, usize) {
+    let z_slices = object_count * dimensions.z as usize;
+    let indices = object_count * dimensions.element_product() as usize;
+    (
+        z_slices
+            .next_power_of_two()
+            .max(settings.initial_z_slice_list_capacity),
+        indices
+            .next_power_of_two()
+            .max(settings.initial_index_list_capacity)
+            .min(max_index_count),
+    )
+}
+
 /// Prepares the buffers necessary to perform GPU clustering for all views.
 ///
-/// A view keeps its buffers from frame to frame while their sizes stay, since
-/// the GPU writes all of what they hold but for the [`ClusterMetadata`]:
+/// A view keeps its buffers from frame to frame while they have room, since the
+/// GPU writes all of what they hold but for the [`ClusterMetadata`]:
 /// [`cluster_on_gpu`] clears the offsets and counts of the clusters before it
 /// counts, the allocation pass clears the scratchpad, and no shader reads a Z
 /// slice or an index that the passes of its frame did not write.
@@ -1629,7 +1441,6 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
     mut commands: Commands,
     mut views_query: Query<(
         Entity,
-        &MainEntity,
         &ExtractedClusterConfig,
         Option<&RenderViewLightProbes<EnvironmentMapLight>>,
         Option<&RenderViewLightProbes<IrradianceVolume>>,
@@ -1641,9 +1452,15 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
     render_queue: Res<RenderQueue>,
     global_clusterable_object_meta: Res<GlobalClusterableObjectMeta>,
     global_cluster_settings: Res<GlobalClusterSettings>,
-    mut render_view_clustering_index_list_sizes: ResMut<RenderViewClusteringReadbackData>,
+    mut max_index_count: Local<Option<usize>>,
 ) {
     let render_device = render_device.into_inner();
+
+    // In a browser, each read of the limits is a call out of WebAssembly for
+    // each limit.
+    let max_index_count = *max_index_count.get_or_insert_with(|| {
+        (render_device.limits().max_storage_buffer_binding_size / size_of::<u32>() as u64) as usize
+    });
 
     let Some(ref global_cluster_settings_gpu) = global_cluster_settings.gpu_clustering else {
         error!("`prepare_clusters_for_gpu_clustering() called when not GPU clustering");
@@ -1652,11 +1469,8 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
 
     let gpu_clustered_lights_storage = &global_clusterable_object_meta.gpu_clustered_lights;
 
-    let mut all_view_main_entities = MainEntityHashSet::default();
-
     for (
         view_entity,
-        view_main_entity,
         extracted_cluster_config,
         maybe_environment_maps,
         maybe_irradiance_volumes,
@@ -1664,26 +1478,7 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
         maybe_view_gpu_clustering_buffers,
     ) in &mut views_query
     {
-        let cluster_count = extracted_cluster_config.dimensions.x as usize
-            * extracted_cluster_config.dimensions.y as usize
-            * extracted_cluster_config.dimensions.z as usize;
-
-        all_view_main_entities.insert(*view_main_entity);
-
-        // Create the readback data.
-        let Ok(view_clustering_buffer_size_data) = render_view_clustering_index_list_sizes
-            .views
-            .entry(*view_main_entity)
-            .or_insert_with(|| {
-                Arc::new(Mutex::new(ViewClusteringReadbackData::new(
-                    global_cluster_settings_gpu,
-                )))
-            })
-            .lock()
-        else {
-            warn!("Failed to acquire lock for view clustering buffer size data; skipping buffer creation for view: {}", view_entity.to_bits());
-            continue;
-        };
+        let cluster_count = extracted_cluster_config.dimensions.element_product() as usize;
 
         // Count the number of each type of clusterable object that we have.
         let clustered_light_count = gpu_clustered_lights_storage.data.len() as u32;
@@ -1698,6 +1493,15 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
         // Light textures share the decal buffer but aren't clusterable objects.
         let decal_count = render_clustered_decals.clusterable_decal_count() as u32;
 
+        let object_count =
+            clustered_light_count + reflection_probe_count + irradiance_volume_count + decal_count;
+        let (z_slice_list_capacity, index_list_capacity) = list_capacities(
+            global_cluster_settings_gpu,
+            object_count as usize,
+            extracted_cluster_config.dimensions,
+            max_index_count,
+        );
+
         let metadata = ClusterMetadata {
             indirect_draw_params: ClusterRasterIndirectDrawParams {
                 index_count: 6,
@@ -1711,17 +1515,12 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
             reflection_probe_count,
             irradiance_volume_count,
             decal_count,
-            index_list_capacity: view_clustering_buffer_size_data.max_index_list_capacity as u32,
-            z_slice_list_capacity: view_clustering_buffer_size_data.z_slice_list_capacity as u32,
-            farthest_z: 0,
         };
 
-        let z_slice_count = view_clustering_buffer_size_data.z_slice_list_capacity;
-        let index_list_capacity = view_clustering_buffer_size_data.max_index_list_capacity;
         if let Some(mut view_gpu_clustering_buffers) = maybe_view_gpu_clustering_buffers
-            && view_gpu_clustering_buffers.is_sized_for(cluster_count, z_slice_count)
+            && view_gpu_clustering_buffers.has_room_for(cluster_count, z_slice_list_capacity)
             && maybe_view_clusters_bindings
-                .is_some_and(|bindings| bindings.is_reserved_for(cluster_count, index_list_capacity))
+                .is_some_and(|bindings| bindings.has_room_for(cluster_count, index_list_capacity))
         {
             view_gpu_clustering_buffers
                 .cluster_metadata_buffer
@@ -1736,7 +1535,7 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
         view_clusters_bindings.write_buffers(render_device, &render_queue);
 
         let mut view_gpu_clustering_buffers =
-            ViewGpuClusteringBuffers::new(cluster_count, z_slice_count);
+            ViewGpuClusteringBuffers::new(cluster_count, z_slice_list_capacity);
         view_gpu_clustering_buffers
             .cluster_metadata_buffer
             .set(metadata);
@@ -1745,12 +1544,6 @@ pub(crate) fn prepare_clusters_for_gpu_clustering(
             .entity(view_entity)
             .insert((view_clusters_bindings, view_gpu_clustering_buffers));
     }
-
-    // Clear out clustering allocations corresponding to views that don't exist
-    // any longer.
-    render_view_clustering_index_list_sizes
-        .views
-        .retain(|view_main_entity, _| all_view_main_entities.contains(view_main_entity));
 }
 
 impl ExtractResource<RenderApp, GpuClusteringPlugin> for GlobalClusterSettings {
@@ -1758,5 +1551,48 @@ impl ExtractResource<RenderApp, GpuClusteringPlugin> for GlobalClusterSettings {
 
     fn extract_resource(source: &Self::Source) -> Self {
         source.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cluster_far_z, list_capacities};
+    use bevy_light::cluster::{assign::calculate_cluster_factors, GlobalClusterGpuSettings};
+    use bevy_math::UVec3;
+
+    /// The factors of the clusters are finite, also when every object ends
+    /// within the first cluster, or when there is none (negative infinity).
+    #[test]
+    fn clusters_end_beyond_the_plane_they_start_at() {
+        let near = 5.0;
+        for is_orthographic in [false, true] {
+            for far in [f32::NEG_INFINITY, -3.0, 0.0, near, f32::NAN] {
+                let end = cluster_far_z(near, far, is_orthographic);
+                assert!(end > near, "{far}: {end}");
+                let factors = calculate_cluster_factors(near, end, 24.0, is_orthographic);
+                assert!(factors.is_finite(), "{far}: {factors}");
+            }
+            assert_eq!(cluster_far_z(near, 27.0, is_orthographic), 27.0);
+        }
+    }
+
+    /// The lists of a view have room for objects that each reach every cluster,
+    /// and no less than the application asks for, within what the device binds.
+    #[test]
+    fn the_lists_of_a_view_have_room_for_every_object_in_every_cluster() {
+        let settings = GlobalClusterGpuSettings {
+            initial_z_slice_list_capacity: 1024,
+            initial_index_list_capacity: 65536,
+        };
+        let capacities =
+            |objects| list_capacities(&settings, objects, UVec3::new(13, 13, 24), 1 << 25);
+        assert_eq!(capacities(0), (1024, 65536));
+        assert_eq!(capacities(16), (1024, 65536));
+        assert_eq!(capacities(100_000).1, 1 << 25);
+        for objects in [17, 43, 300] {
+            let (z_slices, indices) = capacities(objects);
+            assert!(z_slices >= objects * 24, "{objects}: {z_slices}");
+            assert!(indices >= objects * 13 * 13 * 24, "{objects}: {indices}");
+        }
     }
 }

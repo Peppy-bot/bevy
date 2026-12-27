@@ -1,3 +1,4 @@
+use crate::gpu::{cluster_far_z, farthest_clustered_z};
 use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::UntypedAssetId;
@@ -22,8 +23,9 @@ use bevy_light::cluster::assign::{calculate_cluster_factors, ClusterableObjectTy
 use bevy_light::SunDisk;
 use bevy_light::{
     spot_light_clip_from_view, spot_light_world_from_view, AmbientLight, CascadeShadowConfig,
-    Cascades, DirectionalLight, DirectionalLightShadowMap, GlobalAmbientLight, PointLight,
-    PointLightShadowMap, RectLight, ShadowFilteringMethod, SpotLight, VolumetricLight,
+    Cascades, DirectionalLight, DirectionalLightShadowMap, EnvironmentMapLight, GlobalAmbientLight,
+    IrradianceVolume, PointLight, PointLightShadowMap, RectLight, ShadowFilteringMethod, SpotLight,
+    VolumetricLight,
 };
 use bevy_log::warn_once;
 use bevy_material::{
@@ -1069,6 +1071,8 @@ pub fn prepare_lights(
             Option<&RenderLayers>,
             Has<NoIndirectDrawing>,
             Option<&AmbientLight>,
+            Option<&RenderViewLightProbes<EnvironmentMapLight>>,
+            Option<&RenderViewLightProbes<IrradianceVolume>>,
         ),
         With<Camera3d>,
     >,
@@ -1478,6 +1482,8 @@ pub fn prepare_lights(
         maybe_layers,
         _no_indirect_drawing,
         _maybe_ambient_override,
+        _maybe_environment_maps,
+        _maybe_irradiance_volumes,
     ) in sorted_cameras
         .0
         .iter()
@@ -1773,6 +1779,8 @@ pub fn prepare_lights(
         maybe_layers,
         no_indirect_drawing,
         maybe_ambient_override,
+        maybe_environment_maps,
+        maybe_irradiance_volumes,
     ) in sorted_cameras
         .0
         .iter()
@@ -1791,9 +1799,19 @@ pub fn prepare_lights(
         });
 
         let is_orthographic = extracted_view.clip_from_view.w_axis.w == 1.0;
+        let clusters_far = clusters.far.unwrap_or_else(|| {
+            let farthest_z = farthest_clustered_z(
+                extracted_view,
+                &global_clusterable_object_meta.gpu_clustered_lights,
+                maybe_environment_maps,
+                maybe_irradiance_volumes,
+                decals.as_deref(),
+            );
+            cluster_far_z(clusters.near, farthest_z, is_orthographic)
+        });
         let cluster_factors_zw = calculate_cluster_factors(
             clusters.near,
-            clusters.far,
+            clusters_far,
             clusters.dimensions.z as f32,
             is_orthographic,
         );

@@ -9,7 +9,7 @@ use bevy_light::{
     },
     ClusteredDecal, EnvironmentMapLight, IrradianceVolume, PointLight, RectLight, SpotLight,
 };
-use bevy_math::{uvec4, UVec3, UVec4, Vec4};
+use bevy_math::{uvec4, UVec3, UVec4, Vec3, Vec4, Vec4Swizzles};
 use bevy_render::{
     render_resource::{
         BindingResource, Buffer, BufferBindingType, BufferUsages, DownlevelFlags, RawBufferVec,
@@ -172,7 +172,10 @@ pub struct GpuClusteredLights {
 pub struct ExtractedClusterConfig {
     /// Special near value for cluster calculations
     pub(crate) near: f32,
-    pub(crate) far: f32,
+    /// The far plane of the last clusters, or `None` where they end with the
+    /// farthest object that the view clusters on the GPU in this frame
+    /// ([`gpu::farthest_clustered_z`]).
+    pub(crate) far: Option<f32>,
     /// Number of clusters in `X` / `Y` / `Z` in the view frustum
     pub(crate) dimensions: UVec3,
 }
@@ -181,7 +184,7 @@ impl<'a> From<&'a Clusters> for ExtractedClusterConfig {
     fn from(clusters: &'a Clusters) -> Self {
         Self {
             near: clusters.near,
-            far: clusters.far,
+            far: Some(clusters.far),
             dimensions: clusters.dimensions,
         }
     }
@@ -310,6 +313,14 @@ impl GpuClusteredLights {
 
     pub(crate) fn is_storage_buffer(&self) -> bool {
         self.is_storage_buffer
+    }
+
+    /// The center and the radius of the sphere that each light reaches.
+    pub(crate) fn bounding_spheres(&self) -> impl Iterator<Item = (Vec3, f32)> {
+        self.data
+            .values()
+            .iter()
+            .map(|light| (light.position_radius.xyz(), light.range))
     }
 
     /// Adds a light, of which the buffer holds at most
@@ -753,13 +764,13 @@ impl ViewClusterBindings {
         }
     }
 
-    /// Whether these are storage buffers with room for exactly `clusters`
-    /// clusters ([`Self::reserve_clusters`]) and `elements` indices
+    /// Whether these are storage buffers for exactly `clusters` clusters
+    /// ([`Self::reserve_clusters`]) with room for `elements` indices
     /// ([`Self::reserve_indices`]).
-    fn is_reserved_for(&self, clusters: usize, elements: usize) -> bool {
+    fn has_room_for(&self, clusters: usize, elements: usize) -> bool {
         matches!(self.buffers, ViewClusterBuffers::Storage { .. })
             && self.n_offsets == clusters
-            && self.n_indices == elements
+            && self.n_indices >= elements
     }
 
     /// The storage buffer that holds the offset and counts of each cluster;
