@@ -9,6 +9,9 @@ import package::render::clustered_forward::ClusterableObjectIndexRanges;
 import bevy_render::maths::quat_rotate;
 @if(IRRADIANCE_VOLUME) import package::light_probe::irradiance_volume::irradiance_volume_light_for_reflection;
 
+/// The largest finite value of an `f32`.
+const FLOAT_MAX: f32 = 3.40282347e+38;
+
 struct EnvironmentMapLight {
     diffuse: vec3<f32>,
     specular: vec3<f32>,
@@ -62,12 +65,17 @@ fn compute_cubemap_sample_dir(
         // Solve for the intersection of that ray with each pair of opposite
         // sides of the simulated boundaries, a box centered at the origin. The
         // ray is inside the box from the last pair that it enters to the first
-        // that it leaves.
+        // that it leaves. A ray that is parallel to a pair crosses neither of
+        // its sides: it stays between them, or never comes there.
         let bounds = light_probe.parallax_correction_bounds;
-        let t0 = (-bounds - ray_origin) / ray_direction;
-        let t1 = (bounds - ray_origin) / ray_direction;
-        let t_in = min(t0, t1);
-        let t_out = max(t0, t1);
+        let parallel = ray_direction == vec3(0.0);
+        let divisor = select(ray_direction, vec3(1.0), parallel);
+        let t0 = (-bounds - ray_origin) / divisor;
+        let t1 = (bounds - ray_origin) / divisor;
+        let between = abs(ray_origin) <= bounds;
+        let t_in_parallel = select(vec3(FLOAT_MAX), vec3(-FLOAT_MAX), between);
+        let t_in = select(min(t0, t1), t_in_parallel, parallel);
+        let t_out = select(max(t0, t1), vec3(FLOAT_MAX), parallel);
         let t_enter = max(max(t_in.x, t_in.y), t_in.z);
         let t_leave = min(min(t_out.x, t_out.y), t_out.z);
 
