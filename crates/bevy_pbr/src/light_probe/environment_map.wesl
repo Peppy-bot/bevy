@@ -42,9 +42,9 @@ fn cubemap_sample_dir(cubemap_from_world: vec4<f32>, world_direction: vec3<f32>)
 ///
 /// With parallax correction, the ray ends on the simulated boundaries of the
 /// light probe, and the cubemap is sampled in the direction of that point from
-/// the light probe's position. The probe's scale shapes the boundaries alone:
-/// both points are in world space, so the stretch of a probe that isn't a cube
-/// doesn't turn the direction.
+/// the point that it was captured from. The probe's scale shapes the boundaries
+/// alone: both points are in world space, so the stretch of a probe that isn't a
+/// cube doesn't turn the direction.
 fn compute_cubemap_sample_dir(
     world_ray_origin: vec3<f32>,
     world_ray_direction: vec3<f32>,
@@ -86,7 +86,7 @@ fn compute_cubemap_sample_dir(
         // none of them.
         if (t_leave >= max(t_enter, 0.0)) {
             world_direction =
-                world_ray_origin + world_ray_direction * t_leave - light_probe.world_position;
+                world_ray_origin + world_ray_direction * t_leave - light_probe.capture_position;
         }
     }
 
@@ -239,13 +239,13 @@ fn compute_radiances(
                 radiances.irradiance += textureSampleLevel(
                     bindings::diffuse_environment_map,
                     bindings::environment_map_sampler,
-                    cubemap_sample_dir(probe.cubemap_from_world, N),
+                    compute_cubemap_sample_dir(world_position, N, probe),
                     0.0).rgb * probe.intensity * probe.weight;
             }
             radiances.radiance += textureSampleLevel(
                 bindings::specular_environment_map,
                 bindings::environment_map_sampler,
-                cubemap_sample_dir(probe.cubemap_from_world, radiance_dir),
+                compute_cubemap_sample_dir(world_position, radiance_dir, probe),
                 radiance_level).rgb * probe.intensity * probe.weight;
         }
         let outdoor_weight = 1.0 - probe.weight;
@@ -507,7 +507,7 @@ fn reflected_maps_irradiance(
             irradiance += textureSampleLevel(
                 bindings::diffuse_environment_map,
                 bindings::environment_map_sampler,
-                cubemap_sample_dir(probe.cubemap_from_world, direction),
+                compute_cubemap_sample_dir(world_position, direction, probe),
                 0.0).rgb * probe.intensity * probe.weight;
         }
         if (probe.weight < 1.0) {
@@ -587,38 +587,30 @@ fn sky_fallback_radiance(direction: vec3<f32>, perceptual_roughness: f32) -> vec
 }
 
 /// The reflection probe bound at slot 0 (`texture_index == 0`) at
-/// `world_position` when no view environment map is attached.
-struct BoundReflectionProbe {
-    weight: f32,
-    intensity: f32,
-    flags: u32,
-    cubemap_from_world: vec4<f32>,
-};
-
+/// `world_position` when no view environment map is attached, with a weight of
+/// 0 where it doesn't hold the fragment.
 fn bound_reflection_probe(
     world_position: vec3<f32>,
     clusterable_object_index_ranges: ptr<function, ClusterableObjectIndexRanges>,
-) -> BoundReflectionProbe {
+) -> LightProbeQueryResult {
     var iterator = light_probe_iterator_new(
         world_position,
         /*is_irradiance_volume=*/ false,
         clusterable_object_index_ranges,
     );
-    var out = BoundReflectionProbe(0.0, 0.0, 0u, vec4(0.0, 0.0, 0.0, 1.0));
-    while (out.weight < 1.0) {
-        let query_result = light_probe_iterator_next(&iterator);
+    var bound: LightProbeQueryResult;
+    bound.weight = 0.0;
+    while (bound.weight < 1.0) {
+        var query_result = light_probe_iterator_next(&iterator);
         if (query_result.texture_index < 0) {
             break;
         }
         if (query_result.texture_index == 0) {
-            out.weight += query_result.weight;
-            out.intensity = query_result.intensity;
-            out.flags = query_result.flags;
-            out.cubemap_from_world = query_result.cubemap_from_world;
+            query_result.weight = min(bound.weight + query_result.weight, 1.0);
+            bound = query_result;
         }
     }
-    out.weight = min(out.weight, 1.0);
-    return out;
+    return bound;
 }
 
 /// The weight of the reflection probes that contain the fragment at

@@ -118,6 +118,11 @@ struct RenderLightProbe {
     /// Irradiance volumes ignore this field.
     cubemap_from_world: Vec4,
 
+    /// The world-space position that the cubemap was captured from.
+    ///
+    /// Irradiance volumes ignore this field.
+    capture_position: Vec3,
+
     /// Various flags associated with the light probe: the bit value of
     /// [`RenderLightProbeFlags`].
     flags: u32,
@@ -267,6 +272,10 @@ where
     // cubemap (for reflection probes): it undoes the rotation of the probe and
     // that of the cubemap within the probe.
     cubemap_from_world: Quat,
+
+    // The world-space position that the cubemap was captured from (for
+    // reflection probes).
+    capture_position: Vec3,
 
     // Smallest mip level of the probe's specular cubemap (0 if none).
     smallest_specular_mip_level: u32,
@@ -422,6 +431,15 @@ pub trait LightProbeComponent: Send + Sync + Component + Sized {
     /// See the comments in [`bevy_light::ParallaxCorrection::Custom`] for more
     /// details.
     fn parallax_correction_bounds(
+        &self,
+        _query_components: &<Self::QueryData as QueryData>::Item<'_, '_>,
+    ) -> Vec3 {
+        Vec3::ZERO
+    }
+
+    /// Returns the point that this light probe's cubemap was captured from, in
+    /// light probe space.
+    fn capture_point(
         &self,
         _query_components: &<Self::QueryData as QueryData>::Item<'_, '_>,
     ) -> Vec3 {
@@ -723,6 +741,8 @@ where
             flags: environment_map.flags(&query_components),
             cubemap_from_world: (light_probe_transform.rotation() * environment_map.rotation())
                 .inverse(),
+            capture_position: world_from_light
+                .transform_point3(environment_map.capture_point(&query_components)),
             smallest_specular_mip_level: environment_map.smallest_specular_mip_level(image_assets),
         })
     }
@@ -815,6 +835,7 @@ where
                 bounding_sphere_radius: light_probe.bounding_sphere_radius,
                 texture_index: cubemap_index as i32,
                 cubemap_from_world: light_probe.cubemap_from_world.into(),
+                capture_position: light_probe.capture_position,
                 intensity: light_probe.intensity,
                 flags: light_probe.flags.bits() as u32,
             });
@@ -837,6 +858,7 @@ where
             intensity: self.intensity,
             flags: self.flags,
             cubemap_from_world: self.cubemap_from_world,
+            capture_position: self.capture_position,
             smallest_specular_mip_level: self.smallest_specular_mip_level,
             asset_id: self.asset_id.clone(),
         }
