@@ -1587,13 +1587,15 @@ impl Material for StandardMaterial {
             if key
                 .bind_group_data
                 .intersects(StandardMaterialKey::SPECULAR_TRANSMISSION)
-                && key
-                    .mesh_key
-                    .contains(MeshPipelineKey::VIEW_TRANSMISSION_TEXTURE)
             {
-                // Do not load prepass normals for transmissive materials
+                // The prepass draws no transmissive mesh, also where the view has no
+                // transmission texture and the main pass draws the mesh by its alpha
+                // mode: the normal and the occlusion there belong to what is behind it.
                 // https://github.com/bevyengine/bevy/pull/11140
-                shader_defs.retain(|def| def != &ShaderDefVal::from("LOAD_PREPASS_NORMALS"));
+                shader_defs.retain(|def| {
+                    def != &ShaderDefVal::from("LOAD_PREPASS_NORMALS")
+                        && def != &ShaderDefVal::from("SCREEN_SPACE_AMBIENT_OCCLUSION")
+                });
             }
         }
 
