@@ -883,8 +883,8 @@ pub(crate) fn add_cubemap_texture_view<'a>(
 ///    accessed by uniform indices, that's not good enough, and we bail out.
 ///
 /// If binding arrays aren't usable, we bind one environment map to each view, its
-/// own or that of its first reflection probe, and limit the number of irradiance
-/// volumes in the scene to 1.
+/// own or that of its first reflection probe, and the voxels of one irradiance
+/// volume, the view's first.
 pub fn binding_arrays_are_usable(
     render_device: &RenderDevice,
     render_adapter: &RenderAdapter,
