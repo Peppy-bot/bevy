@@ -83,7 +83,7 @@ pub struct DownsampleShaders {
 pub struct DownsamplePipeline {
     /// The `downsample.wesl` shader.
     shader: Handle<Shader>,
-    /// Whether the device supports subgroup operations.
+    /// Whether the shader uses subgroup operations.
     subgroup_support: bool,
 }
 
@@ -98,10 +98,12 @@ impl FromWorld for DownsamplePipeline {
     fn from_world(world: &mut World) -> Self {
         DownsamplePipeline {
             shader: world.resource::<DownsampleShaders>().general.clone(),
-            subgroup_support: world
-                .resource::<RenderDevice>()
-                .features()
-                .contains(WgpuFeatures::SUBGROUP),
+            // A browser requires `enable subgroups;` in the shader, which naga refuses.
+            subgroup_support: cfg!(not(target_family = "wasm"))
+                && world
+                    .resource::<RenderDevice>()
+                    .features()
+                    .contains(WgpuFeatures::SUBGROUP),
         }
     }
 }
