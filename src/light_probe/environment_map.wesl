@@ -9,9 +9,6 @@ import package::render::clustered_forward::ClusterableObjectIndexRanges;
 import bevy_render::maths::quat_rotate;
 @if(IRRADIANCE_VOLUME) import package::light_probe::irradiance_volume::irradiance_volume_light_for_reflection;
 
-/// The maximum representable value in a 32-bit floating point number.
-const FLOAT_MAX: f32 = 3.40282347e+38;
-
 struct EnvironmentMapLight {
     diffuse: vec3<f32>,
     specular: vec3<f32>,
@@ -62,31 +59,26 @@ fn compute_cubemap_sample_dir(
         let ray_origin = (light_probe.light_from_world * vec4(world_ray_origin, 1.0)).xyz;
         let ray_direction = (light_probe.light_from_world * vec4(world_ray_direction, 0.0)).xyz;
 
-        // Solve for the intersection of that ray with each side of the
-        // simulated boundaries, a box centered at the origin.
+        // Solve for the intersection of that ray with each pair of opposite
+        // sides of the simulated boundaries, a box centered at the origin. The
+        // ray is inside the box from the last pair that it enters to the first
+        // that it leaves.
         let bounds = light_probe.parallax_correction_bounds;
-        var t0 = (-bounds - ray_origin) / ray_direction;
-        var t1 = (bounds - ray_origin) / ray_direction;
+        let t0 = (-bounds - ray_origin) / ray_direction;
+        let t1 = (bounds - ray_origin) / ray_direction;
+        let t_in = min(t0, t1);
+        let t_out = max(t0, t1);
+        let t_enter = max(max(t_in.x, t_in.y), t_in.z);
+        let t_leave = min(min(t_out.x, t_out.y), t_out.z);
 
-        // We're shooting the rays forward, so we need to rule out negative time
-        // values. So, if t is negative, make it a large value so that we won't
-        // choose it below.
-        // We would use infinity here but WGSL forbids it:
-        // https://github.com/gfx-rs/wgpu/issues/5515
-        t0 = select(vec3(FLOAT_MAX), t0, t0 >= vec3(0.0));
-        t1 = select(vec3(FLOAT_MAX), t1, t1 >= vec3(0.0));
-
-        // Choose the minimum valid time value to find the intersection of the
-        // first cube face.
-        let t_min = min(t0, t1);
-        let t = min(min(t_min.x, t_min.y), t_min.z);
-
-        // An affine transform keeps the time value of a point of the ray, so
-        // the same value gives the intersection in world space. A ray that
-        // leaves the boundaries behind it meets no face.
-        if (t < FLOAT_MAX) {
+        // The cubemap shows the inner side of the boundaries, so the ray ends
+        // where it leaves them. An affine transform keeps the time value of a
+        // point of the ray, so the same value gives that point in world space.
+        // A ray that misses the boundaries, or leaves them behind it, ends on
+        // none of them.
+        if (t_leave >= max(t_enter, 0.0)) {
             world_direction =
-                world_ray_origin + world_ray_direction * t - light_probe.world_position;
+                world_ray_origin + world_ray_direction * t_leave - light_probe.world_position;
         }
     }
 
