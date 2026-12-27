@@ -9,8 +9,10 @@ import package::render::clustered_forward::ClusterableObjectIndexRanges;
 import bevy_render::maths::quat_rotate;
 @if(IRRADIANCE_VOLUME) import package::light_probe::irradiance_volume::irradiance_volume_light_for_reflection;
 
-/// The largest finite value of an `f32`.
-const FLOAT_MAX: f32 = 3.40282347e+38;
+/// A distance along a ray, in metres, past every boundary of a light probe. It
+/// isn't the largest `f32`: a browser refuses a shader whose decimal literal of
+/// that value is a little above it.
+const BEYOND_ANY_BOUNDARY: f32 = 1.0e30;
 
 struct EnvironmentMapLight {
     diffuse: vec3<f32>,
@@ -73,9 +75,9 @@ fn compute_cubemap_sample_dir(
         let t0 = (-bounds - ray_origin) / divisor;
         let t1 = (bounds - ray_origin) / divisor;
         let between = abs(ray_origin) <= bounds;
-        let t_in_parallel = select(vec3(FLOAT_MAX), vec3(-FLOAT_MAX), between);
+        let t_in_parallel = select(vec3(BEYOND_ANY_BOUNDARY), vec3(-BEYOND_ANY_BOUNDARY), between);
         let t_in = select(min(t0, t1), t_in_parallel, parallel);
-        let t_out = select(max(t0, t1), vec3(FLOAT_MAX), parallel);
+        let t_out = select(max(t0, t1), vec3(BEYOND_ANY_BOUNDARY), parallel);
         let t_enter = max(max(t_in.x, t_in.y), t_in.z);
         let t_leave = min(min(t_out.x, t_out.y), t_out.z);
 
