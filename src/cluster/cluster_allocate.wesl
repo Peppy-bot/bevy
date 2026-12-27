@@ -25,13 +25,11 @@
 //!
 //! [Hillis-Steele scan]: https://en.wikipedia.org/wiki/Prefix_sum#Algorithm_1:_Shorter_span,_more_parallel
 
-import package::cluster::ClusterMetadata;
 import package::render::mesh_view_types::{ClusterOffsetsAndCounts, Lights};
 
 @group(0) @binding(0) var<storage, read_write> offsets_and_counts: ClusterOffsetsAndCounts;
 @group(0) @binding(1) var<uniform> lights: Lights;
-@group(0) @binding(2) var<storage, read_write> clustering_metadata: ClusterMetadata;
-@group(0) @binding(3) var<storage, read_write> scratchpad_offsets_and_counts:
+@group(0) @binding(2) var<storage, read_write> scratchpad_offsets_and_counts:
     ClusterOffsetsAndCounts;
 
 /// The offset of the first clustered light within the buffer for each thread.
@@ -107,14 +105,6 @@ fn allocate_global_main(@builtin(local_invocation_id) local_id: vec3<u32>) {
             current_offset = offsets_and_counts.data[i + 255u][0].x +
                 cluster_object_count(i + 255u);
         }
-    }
-    storageBarrier();
-
-    // Write in the final size. This will be read back to the CPU so that the
-    // buffer can be resized if necessary.
-    if (local_id.x == 0u) {
-        clustering_metadata.index_list_size = offsets_and_counts.data[cluster_count - 1][0].x +
-            cluster_object_count(cluster_count - 1);
     }
 }
 

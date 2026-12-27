@@ -6,8 +6,7 @@
 //! calculates the number of Z slices needed for each object in parallel and
 //! prepares the `ClusterableObjectZSlice` data that the rasterization passes
 //! will consume. It also updates the indirect draw parameters for the
-//! rasterization pass and calculates statistics about the farthest Z value
-//! encountered that the CPU can later read back for dynamic froxel range tuning.
+//! rasterization pass.
 
 import package::cluster::{
     CLUSTERABLE_OBJECT_TYPE_DECAL, CLUSTERABLE_OBJECT_TYPE_IRRADIANCE_VOLUME,
@@ -36,20 +35,14 @@ import bevy_render::view::View;
 /// Information about the view.
 @group(0) @binding(6) var<uniform> view: View;
 
-/// A temporary workgroup-local buffer used to accelerate the "farthest depth of
-/// any object" calculation.
-var<workgroup> shared_farthest_z: array<f32, 64>;
-
 /// The shader entry point.
 ///
 /// We have one invocation per clusterable object.
 @compute @workgroup_size(64, 1, 1)
 fn z_slice_main(
-    @builtin(global_invocation_id) global_invocation_id: vec3<u32>,
-    @builtin(local_invocation_id) local_invocation_id: vec3<u32>
+    @builtin(global_invocation_id) global_invocation_id: vec3<u32>
 ) {
     let id = global_invocation_id.x;
-    let local_id = local_invocation_id.x;
 
     var object_index: u32 = 0u;
     var object_type: u32 = 0xffffffffu;
@@ -112,11 +105,6 @@ fn z_slice_main(
     let view_from_world_scale = compute_view_from_world_scale(view.world_from_view);
     let is_orthographic = view.clip_from_view[3].w == 1.0;
 
-    // Gather the farthest Z value among all clusters in this workgroup.
-    // We want to do this *before* bailing out below so that all threads hit the
-    // same workgroup barriers, which this function uses.
-    accumulate_farthest_z_value(local_id, position, radius, view_from_world_scale, is_orthographic);
-
     // Bail out if we have no clusterable object to work on.
     if (object_type == 0xffffffffu) {
         return;
@@ -141,65 +129,15 @@ fn z_slice_main(
 
 /// Writes a Z slice to the list.
 ///
-/// This silently fails if the list is too small, but it still updates the
-/// instance count, which the CPU reads back. So, if the list is too small, the
-/// CPU will end up being notified and can resize the buffer.
+/// The CPU gives the list room for every object in every Z slice
+/// (`list_capacities` in `gpu.rs`). A slice past its end is left out.
 fn try_write_z_slice(object_index: u32, object_type: u32, z_slice: u32) {
     let z_slice_offset = atomicAdd(&cluster_metadata.indirect_draw_params.instance_count, 1u);
-    if (z_slice_offset >= cluster_metadata.z_slice_list_capacity) {
+    if (z_slice_offset >= arrayLength(&z_slices)) {
         return;
     }
 
     z_slices[z_slice_offset].object_index = object_index;
     z_slices[z_slice_offset].object_type = object_type;
     z_slices[z_slice_offset].z_slice = z_slice;
-}
-
-/// Records the farthest Z value for clusterable objects in this workgroup for
-/// the CPU to read back.
-fn accumulate_farthest_z_value(
-    local_id: u32,
-    position: vec3<f32>,
-    radius: f32,
-    view_from_world_scale: vec3<f32>,
-    is_orthographic: bool
-) {
-    // Compute the maximum Z extent for our clusterable object.
-    let view_from_world_row_2 = transpose(view.view_from_world)[2];
-    let far_z = dot(-view_from_world_row_2, vec4(position, 1.0)) + radius * view_from_world_scale.z;
-    shared_farthest_z[local_id] = far_z;
-    workgroupBarrier();
-
-    // Reduce in local memory to quickly find the maximum Z extent of the
-    // objects in our workgroup.
-    for (var stride = 32u; stride > 0u; stride /= 2u) {
-        if (local_id < stride) {
-            shared_farthest_z[local_id] = max(
-                shared_farthest_z[local_id],
-                shared_farthest_z[local_id + stride]
-            );
-        }
-        workgroupBarrier();
-    }
-
-    // Only the first thread will continue.
-    if (local_id != 0u) {
-        return;
-    }
-
-    // Have the first thread update the global farthest-Z value.
-    // WGSL has no `atomicMax` for floats, so we encode into a u32 that
-    // preserves float ordering and use integer `atomicMax` instead.
-    atomicMax(&cluster_metadata.farthest_z, f32_bits_to_sortable_u32(bitcast<u32>(shared_farthest_z[0u])));
-}
-
-/// Encodes f32 bits into a u32 whose unsigned ordering matches
-/// the float's total order. Positive floats get the sign bit set so they
-/// sort above negative floats; negative floats get all bits flipped so
-/// their ordering is reversed (more negative -> smaller u32).
-///
-/// The CPU decodes with `sortable_u32_to_f32_bits` in `gpu.rs`.
-fn f32_bits_to_sortable_u32(bits: u32) -> u32 {
-    let mask = bitcast<u32>(bitcast<i32>(bits) >> 31) | 0x80000000u;
-    return bits ^ mask;
 }

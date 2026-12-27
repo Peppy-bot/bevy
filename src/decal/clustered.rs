@@ -148,6 +148,14 @@ impl RenderClusteredDecals {
     pub(crate) fn clusterable_decal_count(&self) -> usize {
         self.clusterable_decal_count
     }
+
+    /// The center and the radius of the bounding sphere of each true clustered
+    /// decal.
+    pub(crate) fn bounding_spheres(&self) -> impl Iterator<Item = (Vec3, f32)> {
+        self.decals[..self.clusterable_decal_count]
+            .iter()
+            .map(|decal| (decal.world_position, decal.bounding_sphere_radius))
+    }
 }
 
 /// The per-view bind group entries pertaining to decals.
