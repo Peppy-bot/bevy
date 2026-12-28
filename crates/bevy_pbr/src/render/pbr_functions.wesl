@@ -173,6 +173,33 @@ fn calculate_tbn_mikktspace(world_normal: vec3<f32>, world_tangent: vec4<f32>) -
     return mat3x3(T, B, N);
 }
 
+/// The perceptual roughness of a surface of `perceptual_roughness` under a
+/// texel of its normal map of alpha `normal_map_alpha`, which holds how far the
+/// normals that the texel averages spread.
+///
+/// The mean of unit normals that differ is shorter than 1, by which Toksvig
+/// (2005, "Mipmapping Normal Maps") widens a Blinn-Phong lobe. Here,
+/// `v = 1 - length(mean)^2`, the variance of the normals, adds to the square of
+/// the width of the GGX lobe: an approximation, close while the normals spread
+/// little. The alpha is `1 - v^(1/4)`, on the scale of the perceptual roughness,
+/// so 8 bits resolve the spread that a glossy surface shows. An alpha of 1
+/// leaves the roughness as it is.
+///
+/// `normal_map_scale` scales the slopes of the normals, so it scales their
+/// variance by its square.
+fn widen_roughness(
+    perceptual_roughness: f32,
+    normal_map_alpha: f32,
+    normal_map_scale: f32,
+) -> f32 {
+    let widths = vec2<f32>(
+        perceptual_roughness,
+        (1.0 - normal_map_alpha) * sqrt(abs(normal_map_scale)),
+    );
+    let squared = widths * widths;
+    return min(sqrt(sqrt(dot(squared, squared))), 1.0);
+}
+
 fn apply_normal_mapping(
     standard_material_flags: u32,
     TBN: mat3x3<f32>,
@@ -327,6 +354,20 @@ fn calculate_contact_shadow(
     return 1.0;
 }
 
+/// The share of the direct light of a point or spot light with `flags`
+/// that reaches a fragment under the screen-space ambient occlusion
+/// `screen_space_occlusion`. A light that casts shadows has its shadow map
+/// for that, so it keeps all of its light here. A light that casts none
+/// takes the occlusion in the place of a shadow, so what stands on a
+/// surface darkens the surface under such a light.
+@if(!PREPASS_FRAGMENT)
+fn unshadowed_light_occlusion(flags: u32, screen_space_occlusion: vec3<f32>) -> vec3<f32> {
+    if (flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+        return vec3<f32>(1.0);
+    }
+    return screen_space_occlusion;
+}
+
 @if(!PREPASS_FRAGMENT)
 fn apply_pbr_lighting(
     in: pbr_types::PbrInput,
@@ -349,6 +390,7 @@ fn apply_pbr_lighting(
 
     let diffuse_occlusion = in.diffuse_occlusion;
     let specular_occlusion = in.specular_occlusion;
+    let screen_space_occlusion = in.screen_space_occlusion;
 
     // Neubelt and Pettineo 2013, "Crafting a Next-gen Material Pipeline for The Order: 1886"
     let NdotV = clamp(dot(in.N, in.V), 0.0001, 1.0);
@@ -479,22 +521,29 @@ fn apply_pbr_lighting(
         @else   // LIGHTMAP
         let enable_diffuse = true;
 
+        let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);
+        // A fragment that the light gives nothing reads no shadow: the
+        // product below is zero for each value of the shadow.
+        let is_lit = any(light_contrib != vec3<f32>(0.0));
+
         var shadow: f32 = 1.0;
-        if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+        if (is_lit && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
             shadow = shadows::fetch_point_shadow(light_id, in.world_position, in.world_normal, in.frag_coord.xy);
         }
 
         @if(CONTACT_SHADOWS && DEPTH_PREPASS)
-        if contact_shadow_enabled && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
+        if is_lit && contact_shadow_enabled && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
                 (view_bindings::clustered_lights.data[light_id].flags &
                     mesh_view_types::POINT_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
             let L = normalize(view_bindings::clustered_lights.data[light_id].position_radius.xyz - in.world_position.xyz);
             shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
         }
 
-        let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);
-        direct_light += light_contrib * shadow;
+        direct_light += light_contrib * shadow * unshadowed_light_occlusion(
+            view_bindings::clustered_lights.data[light_id].flags,
+            screen_space_occlusion,
+        );
 
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
         // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
@@ -533,8 +582,13 @@ fn apply_pbr_lighting(
         @else   // LIGHTMAP
         let enable_diffuse = true;
 
+        let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);
+        // A fragment that the light gives nothing reads no shadow: the
+        // product below is zero for each value of the shadow.
+        let is_lit = any(light_contrib != vec3<f32>(0.0));
+
         var shadow: f32 = 1.0;
-        if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+        if (is_lit && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && (view_bindings::clustered_lights.data[light_id].flags &
                     mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
             shadow = shadows::fetch_spot_shadow(
@@ -547,15 +601,17 @@ fn apply_pbr_lighting(
         }
 
         @if(CONTACT_SHADOWS && DEPTH_PREPASS)
-        if contact_shadow_enabled && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
+        if is_lit && contact_shadow_enabled && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
                 (view_bindings::clustered_lights.data[light_id].flags &
                     mesh_view_types::POINT_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
             let L = normalize(view_bindings::clustered_lights.data[light_id].position_radius.xyz - in.world_position.xyz);
             shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
         }
 
-        let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);
-        direct_light += light_contrib * shadow;
+        direct_light += light_contrib * shadow * unshadowed_light_occlusion(
+            view_bindings::clustered_lights.data[light_id].flags,
+            screen_space_occlusion,
+        );
 
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
         // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
@@ -602,8 +658,17 @@ fn apply_pbr_lighting(
         @else   // LIGHTMAP
         let enable_diffuse = true;
 
+        var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
+
+        @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)
+        light_contrib = shadows::cascade_debug_visualization(light_contrib, i, view_z);
+
+        // A fragment that the light gives nothing reads no shadow: the
+        // product below is zero for each value of the shadow.
+        let is_lit = any(light_contrib != vec3<f32>(0.0));
+
         var shadow: f32 = 1.0;
-        if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u) {
+        if (is_lit && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u) {
             shadow = in.directional_shadow_factor;
             if ((view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
                 shadow *= shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
@@ -611,17 +676,13 @@ fn apply_pbr_lighting(
         }
 
         @if(CONTACT_SHADOWS && DEPTH_PREPASS)
-        if contact_shadow_enabled && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
+        if is_lit && contact_shadow_enabled && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
                 (view_bindings::lights.directional_lights[i].flags &
                     mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
             let L = view_bindings::lights.directional_lights[i].direction_to_light;
             shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
         }
 
-        var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
-
-        @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)
-        light_contrib = shadows::cascade_debug_visualization(light_contrib, i, view_z);
         direct_light += light_contrib * shadow;
 
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
@@ -701,9 +762,17 @@ fn apply_pbr_lighting(
     var found_diffuse_indirect = false;
 
 @if(LIGHTMAP) {
-    indirect_light += in.lightmap_light * diffuse_color;
+    // The bake holds no occlusion of what stands on the lightmapped surface
+    // now, so the screen-space occlusion darkens the lightmap's light.
+    indirect_light += in.lightmap_light * diffuse_color * screen_space_occlusion;
     found_diffuse_indirect = true;
 }
+
+    // The scale of the environment map's reflection, per channel: the
+    // input's, and where an irradiance volume holds the fragment, the scale
+    // that gives the reflection the level and the color of the volume's
+    // light (`environment_map::baked_reflection_scale`).
+    var reflection_scale = in.reflection_scale;
 
     @if(IRRADIANCE_VOLUME)
     // Irradiance volume light (indirect)
@@ -713,8 +782,20 @@ fn apply_pbr_lighting(
             in.N,
             &clusterable_object_index_ranges,
         );
-        indirect_light += irradiance_volume_light * diffuse_color * diffuse_occlusion;
+        indirect_light += irradiance_volume_light.irradiance * diffuse_color * diffuse_occlusion;
         found_diffuse_indirect = true;
+
+        @if(ENVIRONMENT_MAP)
+        if (irradiance_volume_light.found) {
+            reflection_scale = environment_map::baked_reflection_scale(
+                irradiance_volume_light.irradiance,
+                in.N,
+                R,
+                roughness,
+                in.world_position.xyz,
+                &clusterable_object_index_ranges,
+            );
+        }
     }
 
     // Environment map light (indirect)
@@ -746,7 +827,7 @@ fn apply_pbr_lighting(
 
     indirect_light += environment_light.diffuse * diffuse_occlusion;
     if (!use_ssr) {
-        indirect_light += environment_light.specular * specular_occlusion;
+        indirect_light += environment_light.specular * specular_occlusion * reflection_scale;
     }
 }
 

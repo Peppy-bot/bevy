@@ -9,15 +9,16 @@
 //! [`NormalPrepass`]
 //! [`MotionVectorPrepass`]
 //!
-//! The textures are automatically added to the default mesh view bindings. You can also get the raw textures
-//! by querying the [`ViewPrepassTextures`] component on any camera with a prepass component.
+//! The depth, the normals and the deferred texture are automatically added to the default mesh view bindings.
+//! You can also get the raw textures, the motion vectors among them, by querying the [`ViewPrepassTextures`]
+//! component on any camera with a prepass component.
 //!
 //! The depth prepass will always run and generate the depth buffer as a side effect, but it won't copy it
 //! to a separate texture unless the [`DepthPrepass`] is activated. This means that if any prepass component is present
 //! it will always create a depth buffer that will be used by the main pass.
 //!
-//! When using the default mesh view bindings you should be able to use `prepass_depth()`,
-//! `prepass_normal()`, and `prepass_motion_vector()` to load the related textures.
+//! When using the default mesh view bindings you should be able to use `prepass_depth()` and
+//! `prepass_normal()` to load the related textures.
 //! These functions are defined in `bevy_pbr::prepass::utils`. See the [`shader_prepass` example](https://github.com/bevyengine/bevy/blob/latest/examples/shader/shader_prepass.rs) that shows how to use them.
 //!
 //! The prepass runs for each `Material`. You can control if the prepass should run per-material by setting the `prepass_enabled`

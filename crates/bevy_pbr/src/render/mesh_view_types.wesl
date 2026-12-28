@@ -13,6 +13,9 @@ struct ClusteredLight {
     shadow_map_near_z: f32,
     decal_index: u32,
     range: f32,
+    /// The box that holds the light while it casts no shadow map.
+    bounds_min: vec3<f32>,
+    bounds_max: vec3<f32>,
 };
 
 const POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT: u32                    = 1u << 0u;
@@ -126,7 +129,7 @@ struct ClusterOffsetsAndCounts {
 };
 @if(!AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
 struct ClusteredLights {
-    data: array<ClusteredLight, 204u>,
+    data: array<ClusteredLight, 146u>,
 };
 @if(!AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
 struct ClusterableObjectIndexLists {
@@ -159,6 +162,11 @@ struct LightProbe {
     intensity: f32,
     world_position: vec3<f32>,
     cubemap_index: i32,
+    /// The rotation, a quaternion, that takes a direction from world space to
+    /// the space of the cubemap.
+    cubemap_from_world: vec4<f32>,
+    /// The position in world space that the cubemap was captured from.
+    capture_position: vec3<f32>,
     /// Various flags that apply to this light probe.
     flags: u32,
 };
@@ -181,6 +189,16 @@ struct LightProbes {
     /// Whether the environment map attached to the view affects the diffuse
     /// lighting for lightmapped meshes.
     view_environment_map_affects_lightmapped_mesh_diffuse: u32,
+    /// Analytical sky fallback for fragments outside reflection probes on
+    /// devices without binding arrays: xyz is diffuse sky irradiance (cd/m^2),
+    /// w is 1.0 when active and 0.0 otherwise.
+    fallback_sky_irradiance: vec4<f32>,
+    /// xyz: mean sky radiance near the horizon (cd/m^2).
+    fallback_horizon_radiance: vec4<f32>,
+    /// xyz: ground radiance below the horizon (cd/m^2).
+    fallback_ground_radiance: vec4<f32>,
+    /// xyz: unit world-space up vector for the sky fallback hemisphere.
+    fallback_up: vec4<f32>,
 };
 
 /// Settings for screen space reflections.

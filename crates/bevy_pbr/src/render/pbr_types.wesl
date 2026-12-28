@@ -55,6 +55,7 @@ const STANDARD_MATERIAL_FLAGS_ANISOTROPY_TEXTURE_BIT: u32            = 1u << 17u
 const STANDARD_MATERIAL_FLAGS_SPECULAR_TEXTURE_BIT: u32              = 1u << 18u;
 const STANDARD_MATERIAL_FLAGS_SPECULAR_TINT_TEXTURE_BIT: u32         = 1u << 19u;
 const STANDARD_MATERIAL_FLAGS_METALLIC_ROUGHNESS_RG_BIT: u32         = 1u << 20u;
+const STANDARD_MATERIAL_FLAGS_NORMAL_MAP_SPREAD_BIT: u32             = 1u << 21u;
 const STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS: u32          = 7u << 29u; // (0b111u << 29u)
 const STANDARD_MATERIAL_FLAGS_ALPHA_MODE_OPAQUE: u32                 = 0u << 29u;
 const STANDARD_MATERIAL_FLAGS_ALPHA_MODE_MASK: u32                   = 1u << 29u;
@@ -125,6 +126,20 @@ struct PbrInput {
     /// Multiplier applied to all directional lights, even those without shadow maps.
     /// Use this to supply your own shadows. Defaults to 1.0.
     directional_shadow_factor: f32,
+    /// The scale of the environment maps' reflection, per channel. Defaults
+    /// to 1.0; a material that reads its own lightmap sets it to the
+    /// lightmap's `environment_map::baked_reflection_scale`, and
+    /// `apply_pbr_lighting` replaces it where an irradiance volume holds the
+    /// fragment.
+    reflection_scale: vec3<f32>,
+    /// The square of the screen-space ambient occlusion alone, without the
+    /// material's occlusion texture and without the multi-bounce term of
+    /// `diffuse_occlusion`. Defaults to 1.0, which it also is without SSAO.
+    /// `apply_pbr_lighting` darkens with it the light that has no shadow
+    /// of its own and that `diffuse_occlusion` does not reach: the
+    /// lightmap's light, and the direct light of each point and spot light
+    /// that casts no shadow.
+    screen_space_occlusion: vec3<f32>,
 };
 
 /// Creates a PbrInput with default values
@@ -135,6 +150,8 @@ fn pbr_input_new() -> PbrInput {
     pbr_input.diffuse_occlusion = vec3<f32>(1.0);
     // If SSAO is enabled, then this gets overwritten with proper specular occlusion. If it's not, then we get specular environment map unoccluded (we have no data with which to occlude it with).
     pbr_input.specular_occlusion = 1.0;
+    pbr_input.reflection_scale = vec3<f32>(1.0);
+    pbr_input.screen_space_occlusion = vec3<f32>(1.0);
 
     pbr_input.frag_coord = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     pbr_input.world_position = vec4<f32>(0.0, 0.0, 0.0, 1.0);

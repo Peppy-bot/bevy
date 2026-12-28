@@ -9,11 +9,11 @@ use bevy_light::{
     },
     ClusteredDecal, EnvironmentMapLight, IrradianceVolume, PointLight, RectLight, SpotLight,
 };
-use bevy_math::{uvec4, UVec3, UVec4, Vec4};
+use bevy_math::{uvec4, UVec3, UVec4, Vec3, Vec4, Vec4Swizzles};
 use bevy_render::{
     render_resource::{
-        BindingResource, BufferBindingType, BufferUsages, DownlevelFlags, RawBufferVec, ShaderSize,
-        ShaderType, StorageBuffer, UniformBuffer,
+        BindingResource, Buffer, BufferBindingType, BufferUsages, DownlevelFlags, RawBufferVec,
+        ShaderSize, ShaderType, StorageBuffer, UniformBuffer,
     },
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     sync_world::{MainEntity, RenderEntity},
@@ -28,7 +28,7 @@ pub(crate) mod gpu;
 
 // NOTE: this must be kept in sync with the same constants in
 // `mesh_view_types.wesl`.
-pub const MAX_UNIFORM_BUFFER_CLUSTERABLE_OBJECTS: usize = 204;
+pub const MAX_UNIFORM_BUFFER_CLUSTERABLE_OBJECTS: usize = 146;
 // Make sure that the clusterable object buffer doesn't overflow the maximum
 // size of a UBO on WebGL 2.
 const _: () =
@@ -131,6 +131,11 @@ pub struct GpuClusteredLight {
     pub(crate) decal_index: u32,
     /// The radius of the range that the light affects, used for clustering.
     pub(crate) range: f32,
+    /// The corner of the lowest coordinates of the box that holds the light
+    /// ([`UnshadowedLightBounds`](crate::UnshadowedLightBounds)); `w` is unused.
+    pub(crate) bounds_min: Vec4,
+    /// The corner of the highest coordinates of that box; `w` is unused.
+    pub(crate) bounds_max: Vec4,
 }
 
 /// Contains information about clusterable objects in the scene that's global:
@@ -167,7 +172,10 @@ pub struct GpuClusteredLights {
 pub struct ExtractedClusterConfig {
     /// Special near value for cluster calculations
     pub(crate) near: f32,
-    pub(crate) far: f32,
+    /// The far plane of the last clusters, or `None` where they end with the
+    /// farthest object that the view clusters on the GPU in this frame
+    /// ([`gpu::farthest_clustered_z`]).
+    pub(crate) far: Option<f32>,
     /// Number of clusters in `X` / `Y` / `Z` in the view frustum
     pub(crate) dimensions: UVec3,
 }
@@ -176,7 +184,7 @@ impl<'a> From<&'a Clusters> for ExtractedClusterConfig {
     fn from(clusters: &'a Clusters) -> Self {
         Self {
             near: clusters.near,
-            far: clusters.far,
+            far: Some(clusters.far),
             dimensions: clusters.dimensions,
         }
     }
@@ -307,10 +315,21 @@ impl GpuClusteredLights {
         self.is_storage_buffer
     }
 
+    /// The center and the radius of the sphere that each light reaches.
+    pub(crate) fn bounding_spheres(&self) -> impl Iterator<Item = (Vec3, f32)> {
+        self.data
+            .values()
+            .iter()
+            .map(|light| (light.position_radius.xyz(), light.range))
+    }
+
+    /// Adds a light, of which the buffer holds at most
+    /// [`Self::max_clustered_lights`].
     pub(crate) fn add(&mut self, light: GpuClusteredLight) {
-        if self.is_storage_buffer || self.data.len() < MAX_UNIFORM_BUFFER_CLUSTERABLE_OBJECTS {
-            self.data.push(light);
-        }
+        debug_assert!(self
+            .max_clustered_lights()
+            .is_none_or(|max| self.len() < max));
+        self.data.push(light);
     }
 
     pub(crate) fn write_buffer(
@@ -346,6 +365,8 @@ impl GpuClusteredLights {
         }
     }
 
+    /// How many lights the buffer holds at most; none for a storage buffer,
+    /// which grows with its lights.
     pub fn max_clustered_lights(&self) -> Option<usize> {
         if self.is_storage_buffer {
             None
@@ -743,6 +764,27 @@ impl ViewClusterBindings {
         }
     }
 
+    /// Whether these are storage buffers for exactly `clusters` clusters
+    /// ([`Self::reserve_clusters`]) with room for `elements` indices
+    /// ([`Self::reserve_indices`]).
+    fn has_room_for(&self, clusters: usize, elements: usize) -> bool {
+        matches!(self.buffers, ViewClusterBuffers::Storage { .. })
+            && self.n_offsets == clusters
+            && self.n_indices >= elements
+    }
+
+    /// The storage buffer that holds the offset and counts of each cluster;
+    /// none before it is written, and none for uniform buffers.
+    fn storage_offsets_and_counts_buffer(&self) -> Option<&Buffer> {
+        match &self.buffers {
+            ViewClusterBuffers::Uniform { .. } => None,
+            ViewClusterBuffers::Storage {
+                cluster_offsets_and_counts,
+                ..
+            } => cluster_offsets_and_counts.buffer(),
+        }
+    }
+
     pub fn write_buffers(&mut self, render_device: &RenderDevice, render_queue: &RenderQueue) {
         match &mut self.buffers {
             ViewClusterBuffers::Uniform {
@@ -837,8 +879,8 @@ impl ViewClusterBuffers {
 // platform: typically, on WebGL 2.
 //
 // NOTE: With uniform buffer max binding size as 16384 bytes
-// that means we can fit 204 clusterable objects in one uniform
-// buffer, which means the count can be at most 204 so it
+// that means we can fit 146 clusterable objects in one uniform
+// buffer, which means the count can be at most 146 so it
 // needs 9 bits.
 // The array of indices can also use u8 and that means the
 // offset in to the array of indices needs to be able to address

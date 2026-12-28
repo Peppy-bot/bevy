@@ -27,7 +27,7 @@ use bevy_camera::{
     Camera, Camera2d, Camera3d, CameraMainTextureUsages, CameraOutputMode, CameraUpdateSystems,
     ClearColor, ClearColorConfig, CompositingSpace, Exposure, Hdr, ManualTextureViewHandle,
     MsaaWriteback, NormalizedRenderTarget, Projection, RenderTarget, RenderTargetInfo,
-    TonemappingPass, Viewport,
+    TonemapInShader, TonemappingPass, Viewport,
 };
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
@@ -486,8 +486,8 @@ pub struct ExtractedCamera {
     ///
     /// This is true for SDR cameras with tonemapping enabled, unless the camera has
     /// [`TonemappingPass`], a non-linear [`CompositingSpace`], or a non-window render
-    /// target. Those exceptions don't apply when the render target is shared by
-    /// multiple cameras.
+    /// target without [`TonemapInShader`]. Those exceptions don't apply when the render
+    /// target is shared by multiple cameras.
     pub tonemap_in_shader: bool,
 }
 
@@ -516,6 +516,7 @@ pub fn extract_cameras(
                 Option<&Projection>,
                 Has<NoIndirectDrawing>,
                 Has<TonemappingPass>,
+                Has<TonemapInShader>,
             ),
         )>,
     >,
@@ -597,6 +598,7 @@ pub fn extract_cameras(
             projection,
             no_indirect_drawing,
             tonemapping_pass,
+            requests_in_shader,
         ),
     ) in query.iter()
     {
@@ -686,6 +688,7 @@ pub fn extract_cameras(
                 hdr_output,
                 tonemapping_enabled,
                 tonemapping_pass,
+                requests_in_shader,
                 compositing_space.copied(),
                 target.as_ref(),
                 shares_target,
@@ -809,6 +812,7 @@ fn tonemaps_in_shader(
     hdr: bool,
     tonemapping_enabled: bool,
     tonemapping_pass: bool,
+    requests_in_shader: bool,
     compositing_space: Option<CompositingSpace>,
     target: Option<&NormalizedRenderTarget>,
     shares_target: bool,
@@ -818,7 +822,8 @@ fn tonemaps_in_shader(
         && (shares_target
             || (!tonemapping_pass
                 && compositing_space.is_none_or(|s| s == CompositingSpace::Linear)
-                && matches!(target, Some(NormalizedRenderTarget::Window(_)))))
+                && (requests_in_shader
+                    || matches!(target, Some(NormalizedRenderTarget::Window(_))))))
 }
 
 /// The main texture format for a camera view.
@@ -1347,6 +1352,7 @@ mod tests {
         hdr: bool,
         tonemapping_enabled: bool,
         tonemapping_pass: bool,
+        requests_in_shader: bool,
         compositing_space: Option<CompositingSpace>,
         target: Option<&'a NormalizedRenderTarget>,
         shares_target: bool,
@@ -1359,6 +1365,7 @@ mod tests {
             hdr: false,
             tonemapping_enabled: true,
             tonemapping_pass: false,
+            requests_in_shader: false,
             compositing_space: None,
             target: Some(target),
             shares_target: false,
@@ -1373,6 +1380,7 @@ mod tests {
                 case.hdr,
                 case.tonemapping_enabled,
                 case.tonemapping_pass,
+                case.requests_in_shader,
                 case.compositing_space,
                 case.target,
                 case.shares_target,
@@ -1442,6 +1450,37 @@ mod tests {
                 "non-window target",
                 CameraCase {
                     target: Some(&texture_view),
+                    ..base
+                },
+                TextureFormat::Rgba16Float,
+                false,
+            ),
+            (
+                "non-window target with TonemapInShader",
+                CameraCase {
+                    target: Some(&texture_view),
+                    requests_in_shader: true,
+                    ..base
+                },
+                OUTPUT_FORMAT,
+                true,
+            ),
+            (
+                "TonemappingPass and TonemapInShader on a non-window target",
+                CameraCase {
+                    target: Some(&texture_view),
+                    tonemapping_pass: true,
+                    requests_in_shader: true,
+                    ..base
+                },
+                TextureFormat::Rgba16Float,
+                false,
+            ),
+            (
+                "Hdr camera with TonemapInShader",
+                CameraCase {
+                    hdr: true,
+                    requests_in_shader: true,
                     ..base
                 },
                 TextureFormat::Rgba16Float,

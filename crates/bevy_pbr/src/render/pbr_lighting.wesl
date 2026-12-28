@@ -296,7 +296,7 @@ fn F_Schlick(f0: f32, f90: f32, VdotH: f32) -> f32 {
 
 fn fresnel(f0: vec3<f32>, LdotH: f32) -> vec3<f32> {
     // f_90 suitable for ambient occlusion
-    // see https://google.github.io/filament/Filament.md.html#lighting/occlusion
+    // see https://google.github.io/filament/Filament.md.html#lighting/occlusion/specularocclusion
     let f90 = saturate(dot(f0, vec3<f32>(50.0 * 0.33)));
     return F_Schlick_vec(f0, f90, LdotH);
 }
@@ -625,6 +625,10 @@ fn point_light(
     let V = (*input).V;
 
     let light = &view_bindings::clustered_lights.data[light_id];
+    if any(P < (*light).bounds_min) || any(P > (*light).bounds_max) {
+        return vec3<f32>(0.0);
+    }
+
     let light_to_frag = (*light).position_radius.xyz - P;
     let L = normalize(light_to_frag);
     let distance_square = dot(light_to_frag, light_to_frag);

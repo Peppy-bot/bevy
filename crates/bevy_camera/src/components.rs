@@ -101,6 +101,18 @@ pub struct Hdr;
 #[reflect(Component, Default, PartialEq, Hash, Debug)]
 pub struct TonemappingPass;
 
+/// Keeps a camera's tonemapping in its material shaders when it draws to an image or to a
+/// texture view.
+///
+/// Without this component only a camera that draws to a window tonemaps in its shaders. Any
+/// other camera gets an `Rgba16Float` main texture and the pass of [`TonemappingPass`], which
+/// is expensive on mobile, for example for a camera that draws a smaller picture into an image
+/// that is then scaled up to the window. [`Hdr`], [`TonemappingPass`] and a non-linear
+/// [`CompositingSpace`] take precedence over this component.
+#[derive(Component, Default, Copy, Clone, Reflect, PartialEq, Eq, Hash, Debug)]
+#[reflect(Component, Default, PartialEq, Hash, Debug)]
+pub struct TonemapInShader;
+
 /// Color space for alpha compositing. Affects how overlapping semi-transparent layers blend.
 #[derive(Component, Copy, Clone, Reflect, PartialEq, Eq, Hash, Debug, Default)]
 #[reflect(Component, PartialEq, Hash, Debug, Default)]

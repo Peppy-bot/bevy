@@ -88,7 +88,10 @@ image = { version = "0.25.2", default-features = false }
 # It is enabled for now to avoid having to do a significant overhaul of the renderer just for wasm.
 # When the 'atomics' feature is enabled `fragile-send-sync-non-atomic` does nothing
 # and Bevy instead wraps `wgpu` types to verify they are not used off their origin thread.
+# `std` gives the mutexes of `wgpu` that the feature needs to be `Sync`: on native and with WebGL2,
+# `wgpu-core` brings it, and WebGPU alone builds without `wgpu-core`.
 wgpu = { version = "31", default-features = false, features = [
+  "std",
   "wgsl",
   "dx12",
   "metal",

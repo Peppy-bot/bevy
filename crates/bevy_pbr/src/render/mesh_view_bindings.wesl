@@ -62,15 +62,16 @@ const VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE: u32 = 64u;
 @group(0) @binding(17) var depth_prepass_texture: texture_depth_multisampled_2d;
 @if(MULTISAMPLED && NORMAL_PREPASS)
 @group(0) @binding(18) var normal_prepass_texture: texture_multisampled_2d<f32>;
-@if(MULTISAMPLED && MOTION_VECTOR_PREPASS)
-@group(0) @binding(19) var motion_vector_prepass_texture: texture_multisampled_2d<f32>;
 
 @if(!MULTISAMPLED && DEPTH_PREPASS)
 @group(0) @binding(17) var depth_prepass_texture: texture_depth_2d;
 @if(!MULTISAMPLED && NORMAL_PREPASS)
 @group(0) @binding(18) var normal_prepass_texture: texture_2d<f32>;
-@if(!MULTISAMPLED && MOTION_VECTOR_PREPASS)
-@group(0) @binding(19) var motion_vector_prepass_texture: texture_2d<f32>;
+
+// Reads the depths of the shadow maps for the blocker search of PCSS, and of
+// the depth buffer for the ray marches.
+@if(SHADOW_DEPTH_SAMPLER)
+@group(0) @binding(19) var shadow_depth_sampler: sampler;
 
 @if(DEFERRED_PREPASS)
 @group(0) @binding(20) var deferred_prepass_texture: texture_2d<u32>;
@@ -78,7 +79,7 @@ const VISIBILITY_RANGE_UNIFORM_BUFFER_SIZE: u32 = 64u;
 @if(VIEW_TRANSMISSION_TEXTURE)
 @group(0) @binding(21) var view_transmission_texture: texture_2d<f32>;
 
-// Shared linear sampler used for transmission, atmosphere, area-light LUTs, DFG LUT, and PCSS shadows.
+// Shared linear sampler used for transmission, atmosphere, area-light LUTs, and DFG LUT.
 @group(0) @binding(22) var linear_sampler: sampler;
 
 @if(OIT_ENABLED) {

@@ -1,3 +1,4 @@
+use crate::gpu::{cluster_far_z, farthest_clustered_z};
 use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::UntypedAssetId;
@@ -10,9 +11,7 @@ use bevy_camera::visibility::{
 };
 use bevy_camera::{Camera, Camera3d, RenderTarget, ShadowLodOrigin};
 use bevy_color::ColorToComponents;
-use bevy_core_pipeline::schedule::RootNonCameraView;
 use bevy_derive::{Deref, DerefMut};
-use bevy_ecs::schedule::ScheduleLabel;
 use bevy_ecs::system::SystemChangeTick;
 use bevy_ecs::{
     entity::{EntityHashMap, EntityHashSet},
@@ -24,8 +23,9 @@ use bevy_light::cluster::assign::{calculate_cluster_factors, ClusterableObjectTy
 use bevy_light::SunDisk;
 use bevy_light::{
     spot_light_clip_from_view, spot_light_world_from_view, AmbientLight, CascadeShadowConfig,
-    Cascades, DirectionalLight, DirectionalLightShadowMap, GlobalAmbientLight, PointLight,
-    PointLightShadowMap, RectLight, ShadowFilteringMethod, SpotLight, VolumetricLight,
+    Cascades, DirectionalLight, DirectionalLightShadowMap, EnvironmentMapLight, GlobalAmbientLight,
+    IrradianceVolume, PointLight, PointLightShadowMap, RectLight, ShadowFilteringMethod, SpotLight,
+    VolumetricLight,
 };
 use bevy_log::warn_once;
 use bevy_material::{
@@ -95,6 +95,8 @@ pub struct ExtractedPointLight {
     pub soft_shadows_enabled: bool,
     /// whether this point light contributes diffuse light to lightmapped meshes
     pub affects_lightmapped_mesh_diffuse: bool,
+    /// the box that holds the light while it casts no shadow map
+    pub unshadowed_bounds: UnshadowedLightBounds,
 }
 
 #[derive(Component, Debug)]
@@ -248,6 +250,11 @@ pub const MAX_RECT_LIGHTS: usize = 8;
 #[derive(Resource, Clone)]
 pub struct ShadowSamplers {
     pub shadow_comparison_sampler: Sampler,
+    /// Reads the depths of the shadow maps for the blocker search of PCSS. A
+    /// browser refuses a filtering sampler for a depth texture, so this sampler
+    /// does not filter.
+    #[cfg(feature = "experimental_pbr_pcss")]
+    pub shadow_depth_sampler: Sampler,
 }
 
 pub fn init_shadow_samplers(mut commands: Commands, render_device: Res<RenderDevice>) {
@@ -264,6 +271,12 @@ pub fn init_shadow_samplers(mut commands: Commands, render_device: Res<RenderDev
     commands.insert_resource(ShadowSamplers {
         shadow_comparison_sampler: render_device.create_sampler(&SamplerDescriptor {
             compare: Some(CompareFunction::GreaterEqual),
+            ..base_sampler_descriptor
+        }),
+        #[cfg(feature = "experimental_pbr_pcss")]
+        shadow_depth_sampler: render_device.create_sampler(&SamplerDescriptor {
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
             ..base_sampler_descriptor
         }),
     });
@@ -333,6 +346,7 @@ pub fn extract_lights(
                 &CubemapFrusta,
                 Option<&RenderLayers>,
                 Option<&VolumetricLight>,
+                Option<&UnshadowedLightBounds>,
             ),
             Or<(
                 Changed<PointLight>,
@@ -342,6 +356,7 @@ pub fn extract_lights(
                 Changed<RenderLayers>,
                 Changed<CubemapFrusta>,
                 Changed<VolumetricLight>,
+                Changed<UnshadowedLightBounds>,
             )>,
         >,
     >,
@@ -357,6 +372,7 @@ pub fn extract_lights(
                 &Frustum,
                 Option<&RenderLayers>,
                 Option<&VolumetricLight>,
+                Option<&UnshadowedLightBounds>,
             ),
             Or<(
                 Changed<SpotLight>,
@@ -366,6 +382,7 @@ pub fn extract_lights(
                 Changed<RenderLayers>,
                 Changed<Frustum>,
                 Changed<VolumetricLight>,
+                Changed<UnshadowedLightBounds>,
             )>,
         >,
     >,
@@ -464,6 +481,7 @@ pub fn extract_lights(
         frusta,
         maybe_render_layers,
         volumetric_light,
+        unshadowed_bounds,
     ) in point_lights.iter()
     {
         if !view_visibility.get() {
@@ -573,6 +591,7 @@ pub fn extract_lights(
             spot_light_angles: None,
             volumetric: volumetric_light.is_some(),
             affects_lightmapped_mesh_diffuse: point_light.affects_lightmapped_mesh_diffuse,
+            unshadowed_bounds: unshadowed_bounds.copied().unwrap_or_default(),
             #[cfg(feature = "experimental_pbr_pcss")]
             soft_shadows_enabled: point_light.soft_shadows_enabled,
             #[cfg(not(feature = "experimental_pbr_pcss"))]
@@ -596,6 +615,7 @@ pub fn extract_lights(
         frustum,
         maybe_render_layers,
         volumetric_light,
+        unshadowed_bounds,
     ) in spot_lights.iter()
     {
         if !view_visibility.get() {
@@ -712,6 +732,7 @@ pub fn extract_lights(
             spot_light_angles: Some((inner_angle, outer_angle)),
             volumetric: volumetric_light.is_some(),
             affects_lightmapped_mesh_diffuse: spot_light.affects_lightmapped_mesh_diffuse,
+            unshadowed_bounds: unshadowed_bounds.copied().unwrap_or_default(),
             #[cfg(feature = "experimental_pbr_pcss")]
             soft_shadows_enabled: spot_light.soft_shadows_enabled,
             #[cfg(not(feature = "experimental_pbr_pcss"))]
@@ -1050,6 +1071,8 @@ pub fn prepare_lights(
             Option<&RenderLayers>,
             Has<NoIndirectDrawing>,
             Option<&AmbientLight>,
+            Option<&RenderViewLightProbes<EnvironmentMapLight>>,
+            Option<&RenderViewLightProbes<IrradianceVolume>>,
         ),
         With<Camera3d>,
     >,
@@ -1257,13 +1280,27 @@ pub fn prepare_lights(
     // - point-light vs spot-light, so that we can iterate point lights and spot lights in contiguous blocks in the fragment shader,
     // - then those with shadows enabled first, so that the index can be used to render at most `point_light_shadow_maps_count`
     //   point light shadows and `spot_light_shadow_maps_count` spot light shadow maps,
-    // - then by entity as a stable key to ensure that a consistent set of lights are chosen if the light count limit is exceeded.
+    // - then by main-world entity as a stable key to ensure that a consistent set of lights are chosen if the light count limit is exceeded.
+    //   `assign_objects_to_clusters` cuts its list in this same order, so the clusters name the lights that are kept here and no other.
     point_light_entities.sort_by_cached_key(|entity| {
+        let (_, main_entity, light, ..) = point_lights.get(*entity).unwrap();
         (
-            point_or_spot_light_to_clusterable(point_lights.get(*entity).unwrap().2).ordering(),
-            *entity,
+            point_or_spot_light_to_clusterable(light).ordering(),
+            *main_entity,
         )
     });
+
+    // A light past the end of the buffer takes no index and no shadow map.
+    let max_clustered_lights = global_clusterable_object_meta
+        .gpu_clustered_lights
+        .max_clustered_lights()
+        .unwrap_or(usize::MAX);
+    for dropped_light in
+        point_light_entities.drain(max_clustered_lights.min(point_light_entities.len())..)
+    {
+        let (_, _, _, mut light_view_entities, ..) = point_lights.get_mut(dropped_light).unwrap();
+        despawn_entities(&mut commands, mem::take(&mut light_view_entities.0));
+    }
 
     // Sort lights by
     // - those with volumetric (and shadows) enabled first, so that the
@@ -1275,7 +1312,7 @@ pub fn prepare_lights(
     //   lights are chosen if the light count limit is exceeded.
     directional_light_entities.sort_by_cached_key(|entity| {
         let light = directional_lights.get(*entity).unwrap().2;
-        (light.volumetric, light.shadow_maps_enabled, *entity)
+        (!light.volumetric, !light.shadow_maps_enabled, *entity)
     });
 
     if global_clusterable_object_meta.entity_to_index.capacity() < point_light_entities.len() {
@@ -1356,6 +1393,13 @@ pub fn prepare_lights(
             }
         };
 
+        // A shadow map says by itself where its light goes.
+        let bounds = if flags.contains(PointLightFlags::SHADOW_MAPS_ENABLED) {
+            UnshadowedLightBounds::EVERYWHERE
+        } else {
+            light.unshadowed_bounds
+        };
+
         global_clusterable_object_meta
             .gpu_clustered_lights
             .add(GpuClusteredLight {
@@ -1382,6 +1426,8 @@ pub fn prepare_lights(
                 } else {
                     0.0
                 },
+                bounds_min: bounds.min.extend(0.0),
+                bounds_max: bounds.max.extend(0.0),
             });
         global_clusterable_object_meta
             .entity_to_index
@@ -1413,6 +1459,8 @@ pub fn prepare_lights(
                     decal_index: u32::MAX,
                     range: light.range,
                     soft_shadow_size: 0.0,
+                    bounds_min: UnshadowedLightBounds::EVERYWHERE.min.extend(0.0),
+                    bounds_max: UnshadowedLightBounds::EVERYWHERE.max.extend(0.0),
                 });
             global_clusterable_object_meta
                 .entity_to_index
@@ -1434,6 +1482,8 @@ pub fn prepare_lights(
         maybe_layers,
         _no_indirect_drawing,
         _maybe_ambient_override,
+        _maybe_environment_maps,
+        _maybe_irradiance_volumes,
     ) in sorted_cameras
         .0
         .iter()
@@ -1729,6 +1779,8 @@ pub fn prepare_lights(
         maybe_layers,
         no_indirect_drawing,
         maybe_ambient_override,
+        maybe_environment_maps,
+        maybe_irradiance_volumes,
     ) in sorted_cameras
         .0
         .iter()
@@ -1747,9 +1799,19 @@ pub fn prepare_lights(
         });
 
         let is_orthographic = extracted_view.clip_from_view.w_axis.w == 1.0;
+        let clusters_far = clusters.far.unwrap_or_else(|| {
+            let farthest_z = farthest_clustered_z(
+                extracted_view,
+                &global_clusterable_object_meta.gpu_clustered_lights,
+                maybe_environment_maps,
+                maybe_irradiance_volumes,
+                decals.as_deref(),
+            );
+            cluster_far_z(clusters.near, farthest_z, is_orthographic)
+        });
         let cluster_factors_zw = calculate_cluster_factors(
             clusters.near,
-            clusters.far,
+            clusters_far,
             clusters.dimensions.z as f32,
             is_orthographic,
         );
@@ -2132,6 +2194,9 @@ pub fn prepare_lights(
 /// Creates six point shadow maps for a `RetainedViewEntity` identified by the `light_main_entity`
 /// and the six cube face rotation indices. These shadow maps are shared across
 /// all cameras.
+///
+/// `choose_shadow_views_to_draw` makes a view a root view of the render graph
+/// in each frame that changes its shadow map.
 fn create_point_shadow_maps(
     commands: &mut Commands,
     point_light_depth_attachments: &mut HashMap<u32, DepthStencilViewAttachment>,
@@ -2238,7 +2303,10 @@ fn create_point_shadow_maps(
                 face_index,
             },
             (*light_render_layers).clone(),
-            RootNonCameraView(Core3d.intern()),
+            ShadowMapLayer {
+                texture: point_light_depth_texture.texture.id(),
+                layer: base_array_layer,
+            },
         ));
 
         if !matches!(
@@ -2252,6 +2320,9 @@ fn create_point_shadow_maps(
 
 /// Creates the spot shadow map for a `RetainedViewEntity` identified by the `light_main_entity`.
 /// This shadow map is shared across all cameras.
+///
+/// `choose_shadow_views_to_draw` makes the view a root view of the render graph
+/// in each frame that changes its shadow map.
 fn create_spot_shadow_map(
     commands: &mut Commands,
     directional_light_depth_attachments: &mut HashMap<u32, DepthStencilViewAttachment>,
@@ -2332,7 +2403,10 @@ fn create_spot_shadow_map(
             light_entity: *light_entity,
         },
         (*light_render_layers).clone(),
-        RootNonCameraView(Core3d.intern()),
+        ShadowMapLayer {
+            texture: directional_light_depth_texture.texture.id(),
+            layer: base_array_layer,
+        },
     ));
 
     if !matches!(
@@ -2432,7 +2506,6 @@ pub(crate) struct SpecializeShadowsSystemParam<'w, 's> {
     render_materials: Res<'w, ErasedRenderAssets<PreparedMaterial>>,
     render_material_instances: Res<'w, RenderMaterialInstances>,
     shadow_render_phases: Res<'w, ViewBinnedRenderPhases<Shadow>>,
-    render_lightmaps: Res<'w, RenderLightmaps>,
     view_light_entities: Query<'w, 's, (&'static LightEntity, &'static ExtractedView)>,
     shadow_map_visible_entities_query: Query<'w, 's, &'static RenderShadowMapVisibleEntities>,
     light_key_cache: Res<'w, LightKeyCache>,
@@ -2457,7 +2530,6 @@ pub(crate) fn specialize_shadows(
             render_materials,
             render_material_instances,
             shadow_render_phases,
-            render_lightmaps,
             view_light_entities,
             shadow_map_visible_entities_query,
             light_key_cache,
@@ -2576,18 +2648,6 @@ pub(crate) fn specialize_shadows(
 
                 let mut mesh_key =
                     *light_key | MeshPipelineKey::from_bits_retain(mesh.key_bits.bits());
-
-                // Even though we don't use the lightmap in the shadow map, the
-                // `SetMeshBindGroup` render command will bind the data for it. So
-                // we need to include the appropriate flag in the mesh pipeline key
-                // to ensure that the necessary bind group layout entries are
-                // present.
-                if render_lightmaps
-                    .render_lightmaps
-                    .contains_key(visible_entity)
-                {
-                    mesh_key |= MeshPipelineKey::LIGHTMAPPED;
-                }
 
                 mesh_key |= match material.properties.alpha_mode {
                     AlphaMode::Mask(_)
@@ -2930,13 +2990,29 @@ pub const LATE_SHADOW_PASS: bool = true;
 /// At present, these consist of the point and spot light shadow maps.
 pub fn shared_shadow_pass<const IS_LATE: bool>(
     world: &World,
-    view_light_query: ViewQuery<(Entity, &ShadowView, &ExtractedView, Has<OcclusionCulling>)>,
+    view_light_query: ViewQuery<(
+        Entity,
+        &ShadowView,
+        &ExtractedView,
+        Has<OcclusionCulling>,
+        Option<&HeldShadowView>,
+        Has<PreprocessBindGroups>,
+    )>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
+    pipeline_cache: Res<PipelineCache>,
+    preprocess_pipelines: Option<Res<PreprocessPipelines>>,
+    gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
     mut ctx: RenderContext,
 ) {
-    let (view_light_entity, view_light, extracted_light_view, occlusion_culling) =
-        view_light_query.into_inner();
-    view_shadow_pass::<IS_LATE>(
+    let (
+        view_light_entity,
+        view_light,
+        extracted_light_view,
+        occlusion_culling,
+        held,
+        has_preprocess_bind_groups,
+    ) = view_light_query.into_inner();
+    let drawn_phase = view_shadow_pass::<IS_LATE>(
         view_light_entity,
         view_light,
         extracted_light_view,
@@ -2945,6 +3021,15 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
         &shadow_render_phases,
         &mut ctx,
     );
+    if let (Some(phase), Some(held)) = (drawn_phase, held) {
+        held.note_draw(
+            phase,
+            &pipeline_cache,
+            preprocess_pipelines.as_deref(),
+            &gpu_preprocessing_support,
+            has_preprocess_bind_groups,
+        );
+    }
 }
 
 /// Renders the shadow maps that are associated with a specific view.
@@ -3033,23 +3118,22 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
 }
 
 /// A common helper function to render a shadow map.
-fn view_shadow_pass<const IS_LATE: bool>(
+///
+/// Returns the phase that it drew with no error, if any.
+fn view_shadow_pass<'a, const IS_LATE: bool>(
     view_light_entity: Entity,
     view_light: &ShadowView,
     extracted_light_view: &ExtractedView,
     occlusion_culling: bool,
     world: &World,
-    shadow_render_phases: &ViewBinnedRenderPhases<Shadow>,
+    shadow_render_phases: &'a ViewBinnedRenderPhases<Shadow>,
     ctx: &mut RenderContext,
-) {
+) -> Option<&'a BinnedRenderPhase<Shadow>> {
     if IS_LATE && !occlusion_culling {
-        return;
+        return None;
     }
 
-    let Some(shadow_phase) = shadow_render_phases.get(&extracted_light_view.retained_view_entity)
-    else {
-        return;
-    };
+    let shadow_phase = shadow_render_phases.get(&extracted_light_view.retained_view_entity)?;
 
     #[cfg(feature = "trace")]
     let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
@@ -3067,7 +3151,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
 
     if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
         error!("Error encountered while rendering the shadow phase {err:?}");
+        return None;
     }
+    Some(shadow_phase)
 }
 
 /// Creates the [`ClusterableObjectType`] data for a point or spot light.
@@ -3087,7 +3173,7 @@ fn point_or_spot_light_to_clusterable(point_light: &ExtractedPointLight) -> Clus
 
 /// Returns the [`RenderShadowMapVisibleEntities`] table corresponding to the
 /// given [`LightEntity`].
-fn get_shadow_map_visible_entities<'w, 's: 'w>(
+pub(crate) fn get_shadow_map_visible_entities<'w, 's: 'w>(
     shadow_map_visible_entities_query: &'w Query<'w, 's, &'_ RenderShadowMapVisibleEntities>,
     light_entity: &'_ LightEntity,
     extracted_view_light: &'_ ExtractedView,

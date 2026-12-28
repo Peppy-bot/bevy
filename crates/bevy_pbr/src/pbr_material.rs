@@ -405,6 +405,15 @@ pub struct StandardMaterial {
     /// [`Mesh::generate_tangents`]: bevy_mesh::Mesh::generate_tangents
     /// [`Mesh::with_generated_tangents`]: bevy_mesh::Mesh::with_generated_tangents
     ///
+    /// # Mip levels
+    ///
+    /// The alpha of a map with mip levels below the first holds how far the
+    /// normals that each of its texels averages spread, by which the material
+    /// widens its roughness: `1 - v^(1/4)`, with `v` 1 less the squared length
+    /// of the mean of those normals. It is 1 in the first level, and in each
+    /// level of a map that widens nothing. The alpha of a map with one level,
+    /// or of a two-component one, is not read.
+    ///
     /// # Usage
     ///
     /// ```
@@ -1022,6 +1031,7 @@ bitflags::bitflags! {
         const SPECULAR_TEXTURE           = 1 << 18;
         const SPECULAR_TINT_TEXTURE      = 1 << 19;
         const METALLIC_ROUGHNESS_RG      = 1 << 20; // Roughness in red, metallic in green
+        const NORMAL_MAP_SPREAD          = 1 << 21; // Spread of the normals in the alpha of the normal map
         const ALPHA_MODE_RESERVED_BITS   = Self::ALPHA_MODE_MASK_BITS << Self::ALPHA_MODE_SHIFT_BITS; // ← Bitmask reserving bits for the `AlphaMode`
         const ALPHA_MODE_OPAQUE          = 0 << Self::ALPHA_MODE_SHIFT_BITS;                          // ← Values are just sequential values bitshifted into
         const ALPHA_MODE_MASK            = 1 << Self::ALPHA_MODE_SHIFT_BITS;                          //   the bitmask, and can range from 0 to 7.
@@ -1199,6 +1209,11 @@ impl AsBindGroupShaderType<StandardMaterialUniform> for StandardMaterial {
                         ..
                     } => {
                         flags |= StandardMaterialFlags::TWO_COMPONENT_NORMAL_MAP;
+                    }
+                    // The texels of the first level average no normals: the
+                    // alpha of a map without levels below it means nothing.
+                    _ if texture.texture_descriptor.mip_level_count > 1 => {
+                        flags |= StandardMaterialFlags::NORMAL_MAP_SPREAD;
                     }
                     _ => {}
                 }
@@ -1610,13 +1625,15 @@ impl Material for StandardMaterial {
             if key
                 .bind_group_data
                 .intersects(StandardMaterialKey::SPECULAR_TRANSMISSION)
-                && key
-                    .mesh_key
-                    .contains(MeshPipelineKey::VIEW_TRANSMISSION_TEXTURE)
             {
-                // Do not load prepass normals for transmissive materials
+                // The prepass draws no transmissive mesh, also where the view has no
+                // transmission texture and the main pass draws the mesh by its alpha
+                // mode: the normal and the occlusion there belong to what is behind it.
                 // https://github.com/bevyengine/bevy/pull/11140
-                shader_defs.retain(|def| def != &ShaderDefVal::from("LOAD_PREPASS_NORMALS"));
+                shader_defs.retain(|def| {
+                    def != &ShaderDefVal::from("LOAD_PREPASS_NORMALS")
+                        && def != &ShaderDefVal::from("SCREEN_SPACE_AMBIENT_OCCLUSION")
+                });
             }
         }
 
