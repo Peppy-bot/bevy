@@ -123,6 +123,13 @@ impl Default for WgpuSettings {
             limits
         };
 
+        // `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` is marked native only, though WebGL2 also supports it.
+        let features = if cfg!(all(feature = "webgpu", target_family = "wasm")) {
+            WgpuFeatures::empty()
+        } else {
+            WgpuFeatures::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+        };
+
         let dx12_shader_compiler =
             Dx12Compiler::from_env().unwrap_or(if cfg!(feature = "statically-linked-dxc") {
                 Dx12Compiler::StaticDxc
@@ -169,7 +176,7 @@ impl Default for WgpuSettings {
             backends,
             power_preference,
             priority,
-            features: default_features(backends),
+            features,
             disabled_features: None,
             limits,
             constrained_limits: None,
@@ -182,17 +189,6 @@ impl Default for WgpuSettings {
             force_fallback_adapter: false,
             adapter_name: None,
         }
-    }
-}
-
-/// The features that every device is asked for on `backends`.
-///
-/// The WebGPU backend refuses a device that is asked for a native feature.
-fn default_features(backends: Option<Backends>) -> WgpuFeatures {
-    if backends == Some(Backends::BROWSER_WEBGPU) {
-        WgpuFeatures::empty()
-    } else {
-        WgpuFeatures::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
     }
 }
 
@@ -373,19 +369,4 @@ pub fn settings_priority_from_env() -> Option<WgpuSettingsPriority> {
             _ => return None,
         },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_defaults_ask_a_browser_for_no_native_feature() {
-        let refused = WgpuFeatures::ALLOWED_ON_WEB_BACKEND.complement();
-        assert!(!default_features(Some(Backends::BROWSER_WEBGPU)).intersects(refused));
-        for backends in [Backends::all(), Backends::GL] {
-            assert!(default_features(Some(backends))
-                .contains(WgpuFeatures::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES));
-        }
-    }
 }
