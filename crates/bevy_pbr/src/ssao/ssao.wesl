@@ -36,11 +36,6 @@ struct SsaoSettings {
 @group(1) @binding(1) var linear_clamp_sampler: sampler;
 @group(1) @binding(2) var<uniform> view: View;
 
-/// The sectors that the hemisphere of a slice is cut into, one bit each: as many as the paper
-/// takes, whatever the count of the samples. With one sector for each sample, the occlusion of a
-/// slice of 4 samples has 5 values, and its noise shows as dots that blink where surfaces meet.
-const SECTOR_COUNT: f32 = 32.0;
-
 fn load_noise(pixel_coordinates: vec2<i32>) -> vec2<f32> {
     var index = textureLoad(hilbert_index_lut, pixel_coordinates % 64, 0).r;
 
@@ -106,15 +101,17 @@ fn load_and_reconstruct_view_space_position(uv: vec2<f32>, sample_mip_level: f32
 fn updateSectors(
     min_horizon: f32,
     max_horizon: f32,
+    samples_per_slice: f32,
     bitmask: u32,
 ) -> u32 {
-    // A sector counts when the horizons cover the whole of it. A count of
-    // each sector that they touch, or that they half cover, darkens a flat
-    // open surface: the depth that a sample reads from a MIP level stands
-    // a little off the plane of the pixel, so its horizons span a sliver
-    // at the edge of the hemisphere.
-    let start_horizon = u32(ceil(min_horizon * SECTOR_COUNT));
-    let end_horizon = u32(floor(max_horizon * SECTOR_COUNT));
+    // Whole sectors, each counted when the horizons cover half of it or
+    // more. A count of each sector that the horizons touch, however little
+    // of it, darkens a flat open surface: the depth that a sample reads
+    // from a MIP level stands a little off the plane of the pixel, so its
+    // horizons span a sliver of the sector at the edge of the hemisphere,
+    // one sector of the few of a slice.
+    let start_horizon = u32(round(min_horizon * samples_per_slice));
+    let end_horizon = u32(round(max_horizon * samples_per_slice));
     let angle_horizon = end_horizon - min(start_horizon, end_horizon);
 
     return insertBits(bitmask, 0xFFFFFFFFu, start_horizon, angle_horizon);
@@ -125,6 +122,7 @@ fn processSample(
     view_vec: vec3<f32>,
     sampling_direction: f32,
     n: vec2<f32>,
+    samples_per_slice: f32,
     bitmask: ptr<function, u32>,
 ) {
     let delta_position_back_face = delta_position - view_vec * settings.thickness;
@@ -137,7 +135,7 @@ fn processSample(
     front_back_horizon = saturate(fma(vec2(sampling_direction), -front_back_horizon * (1.0 / PI), n));
     front_back_horizon = select(front_back_horizon.xy, front_back_horizon.yx, sampling_direction >= 0.0);
 
-    *bitmask = updateSectors(front_back_horizon.x, front_back_horizon.y, *bitmask);
+    *bitmask = updateSectors(front_back_horizon.x, front_back_horizon.y, samples_per_slice, *bitmask);
 }
 
 @compute
@@ -198,14 +196,14 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let sample_difference_1 = sample_position_1 - pixel_position;
             let sample_difference_2 = sample_position_2 - pixel_position;
 
-            processSample(sample_difference_1, view_vec, -1.0, n, &bitmask);
-            processSample(sample_difference_2, view_vec, 1.0, n, &bitmask);
+            processSample(sample_difference_1, view_vec, -1.0, n, samples_per_slice_side * 2.0, &bitmask);
+            processSample(sample_difference_2, view_vec, 1.0, n, samples_per_slice_side * 2.0, &bitmask);
         }
 
         occluded_sample_count += countOneBits(bitmask);
     }
 
-    visibility = 1.0 - f32(occluded_sample_count) / (slice_count * SECTOR_COUNT);
+    visibility = 1.0 - f32(occluded_sample_count) / (slice_count * 2.0 * samples_per_slice_side);
 
     visibility = clamp(visibility, 0.03, 1.0);
 

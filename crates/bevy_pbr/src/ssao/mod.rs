@@ -189,20 +189,6 @@ impl ScreenSpaceAmbientOcclusionQualityLevel {
     }
 }
 
-/// How many times the spatial denoiser blurs the occlusion. The passes go back and forth between
-/// the noisy texture and the denoised one, and the last has to write the denoised one, so the count
-/// is odd.
-///
-/// The noise that one pass leaves is as smooth as the 3x3 pixels that TAA clips its history to, so
-/// TAA takes it for a change of the picture and shows it: in a view that moves, dots blink where
-/// surfaces meet.
-const SPATIAL_DENOISE_PASSES: usize = 3;
-
-const _: () = assert!(
-    SPATIAL_DENOISE_PASSES % 2 == 1,
-    "the last denoise pass writes the denoised texture"
-);
-
 fn ssao(
     view: ViewQuery<(
         &ExtractedCamera,
@@ -283,24 +269,17 @@ fn ssao(
             timestamp_writes: None,
         });
         spatial_denoise_pass.set_pipeline(spatial_denoise_pipeline);
+        spatial_denoise_pass.set_bind_group(0, &bind_groups.spatial_denoise_bind_group, &[]);
         spatial_denoise_pass.set_bind_group(
             1,
             &bind_groups.common_bind_group,
             &[view_uniform_offset.offset],
         );
-        for bind_group in bind_groups
-            .spatial_denoise_bind_groups
-            .iter()
-            .cycle()
-            .take(SPATIAL_DENOISE_PASSES)
-        {
-            spatial_denoise_pass.set_bind_group(0, bind_group, &[]);
-            spatial_denoise_pass.dispatch_workgroups(
-                camera_size.x.div_ceil(8),
-                camera_size.y.div_ceil(8),
-                1,
-            );
-        }
+        spatial_denoise_pass.dispatch_workgroups(
+            camera_size.x.div_ceil(8),
+            camera_size.y.div_ceil(8),
+            1,
+        );
     }
 
     command_encoder.pop_debug_group();
@@ -557,7 +536,7 @@ fn extract_ssao_settings(
 #[derive(Component)]
 pub struct ScreenSpaceAmbientOcclusionResources {
     preprocessed_depth_texture: CachedTexture,
-    ssao_noisy_texture: CachedTexture, // Pre-spatially denoised texture, and between two denoise passes
+    ssao_noisy_texture: CachedTexture, // Pre-spatially denoised texture
     pub screen_space_ambient_occlusion_texture: CachedTexture, // Spatially denoised texture
     depth_differences_texture: CachedTexture,
     settings_buffer: Buffer,
@@ -703,8 +682,7 @@ pub struct SsaoBindGroups {
     pub common_bind_group: BindGroup,
     pub preprocess_depth_bind_group: BindGroup,
     pub ssao_bind_group: BindGroup,
-    /// From the noisy texture to the denoised one, and back.
-    pub spatial_denoise_bind_groups: [BindGroup; 2],
+    pub spatial_denoise_bind_group: BindGroup,
 }
 
 fn prepare_ssao_bind_groups(
@@ -781,29 +759,23 @@ fn prepare_ssao_bind_groups(
             )),
         );
 
-        let noisy = &ssao_resources.ssao_noisy_texture.default_view;
-        let denoised = &ssao_resources
-            .screen_space_ambient_occlusion_texture
-            .default_view;
-        let spatial_denoise_bind_groups =
-            [(noisy, denoised), (denoised, noisy)].map(|(source, target)| {
-                render_device.create_bind_group(
-                    "ssao_spatial_denoise_bind_group",
-                    &pipeline_cache
-                        .get_bind_group_layout(&pipelines.spatial_denoise_bind_group_layout),
-                    &BindGroupEntries::sequential((
-                        source,
-                        &ssao_resources.depth_differences_texture.default_view,
-                        target,
-                    )),
-                )
-            });
+        let spatial_denoise_bind_group = render_device.create_bind_group(
+            "ssao_spatial_denoise_bind_group",
+            &pipeline_cache.get_bind_group_layout(&pipelines.spatial_denoise_bind_group_layout),
+            &BindGroupEntries::sequential((
+                &ssao_resources.ssao_noisy_texture.default_view,
+                &ssao_resources.depth_differences_texture.default_view,
+                &ssao_resources
+                    .screen_space_ambient_occlusion_texture
+                    .default_view,
+            )),
+        );
 
         commands.entity(entity).insert(SsaoBindGroups {
             common_bind_group,
             preprocess_depth_bind_group,
             ssao_bind_group,
-            spatial_denoise_bind_groups,
+            spatial_denoise_bind_group,
         });
     }
 }
