@@ -2694,6 +2694,8 @@ impl World {
                         match cache.inserter.entities().get_spawned(entity) {
                             Ok(location) => {
                                 if location.archetype_id != cache.archetype_id {
+                                    // Re-read the change tick because observers triggered by previous inserts can advance it.
+                                    let change_tick = self.change_tick();
                                     cache = InserterArchetypeCache {
                                         // SAFETY: we initialized this bundle_id in `register_info`
                                         inserter: unsafe {
@@ -2857,6 +2859,8 @@ impl World {
             for (entity, bundle) in batch_iter {
                 if let Ok(location) = cache.inserter.entities().get_spawned(entity) {
                     if location.archetype_id != cache.archetype_id {
+                        // Re-read the change tick because observers triggered by previous inserts can advance it.
+                        let change_tick = self.change_tick();
                         cache = InserterArchetypeCache {
                             // SAFETY: we initialized this bundle_id in `register_info`
                             inserter: unsafe {
@@ -3418,6 +3422,10 @@ impl World {
     ///
     /// Calling this method prevents [`Tick`]s overflowing and thus prevents false positives when comparing them.
     ///
+    /// The systems of every schedule stored in [`Schedules`] are checked. A schedule that
+    /// [`World::schedule_scope`] has taken out of it, such as one that is running, is checked
+    /// when the scope puts it back.
+    ///
     /// **Note:** Does nothing and returns `None` if the [`World`] counter has not been incremented at least [`CHECK_TICK_THRESHOLD`]
     /// times since the previous pass.
     // TODO: benchmark and optimize
@@ -3973,7 +3981,16 @@ impl World {
             return Err(TryRunScheduleError(label));
         };
 
+        let last_check_tick = self.last_check_tick;
+
         let value = f(self, &mut schedule);
+
+        // A check made during `f` could not see this schedule, which was not in `Schedules`,
+        // so its systems are checked now. They are checked against the current tick, since
+        // some of them may have run since that check.
+        if self.last_check_tick != last_check_tick {
+            schedule.check_change_ticks(CheckChangeTicks(self.change_tick()));
+        }
 
         let old = self.resource_mut::<Schedules>().reinsert(schedule);
         if old.is_some() {
